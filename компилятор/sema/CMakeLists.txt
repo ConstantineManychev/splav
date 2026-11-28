@@ -3,7 +3,13 @@ add_library(splav_sema STATIC
     coverage.cpp
     declarations.cpp
     memory/ast.cpp
+    memory/body.cpp
+    memory/check.cpp
     memory/dump.cpp
+    memory/expressions.cpp
+    memory/program.cpp
+    memory/solver.cpp
+    memory/types.cpp
     names.cpp
     naming.cpp
     program.cpp

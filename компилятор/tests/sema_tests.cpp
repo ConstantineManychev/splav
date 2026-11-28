@@ -1,5 +1,6 @@
 #include "interp/comptime.hpp"
 #include "sema/checker.hpp"
+#include "sema/memory/check.hpp"
 #include "sema/names.hpp"
 #include "sema/program.hpp"
 #include "support/file_io.hpp"
@@ -19,13 +20,16 @@ using namespace splav;
 
 constexpr std::string_view NAME_EXAMPLES = "корпус/злые-имена";
 constexpr std::string_view TYPE_EXAMPLES = "корпус/злые-типы";
+constexpr std::string_view MEMORY_EXAMPLES = "корпус/злые";
 constexpr std::string_view C_HEADER_IMAGES = "модель/заголовки";
 constexpr std::string_view FIXED_TWIN_SUFFIX = ".верно.спл";
 constexpr std::string_view DIAGNOSTICS_EXTENSION = ".диаг";
 constexpr size_t EXPECTED_NAME_EXAMPLES = 11;
 constexpr size_t EXPECTED_TYPE_EXAMPLES = 17;
+constexpr size_t EXPECTED_MEMORY_EXAMPLES = 47;
+constexpr std::string_view CORPUS_PACKAGES[] = {"json", "эхо", "частицы", "ecs", "сжать"};
 
-std::string resolved(const std::filesystem::path& root, const std::filesystem::path& file)
+std::string resolved(const std::filesystem::path& root, const std::filesystem::path& file, bool withMemory = true)
 {
     Program program(findPackageRoot(file), root / pathFromUtf8("библиотека"));
     Module* module = program.loadEntry(file);
@@ -37,6 +41,10 @@ std::string resolved(const std::filesystem::path& root, const std::filesystem::p
     if (reports.empty())
     {
         reports = checkTypes(program, *module, Language::Russian, makeComptimeEvaluator);
+    }
+    if (reports.empty() && withMemory)
+    {
+        reports = memory::checkMemory(program, *module, root / pathFromUtf8(C_HEADER_IMAGES));
     }
     std::string text;
     for (const Report& report : reports)
@@ -111,13 +119,71 @@ SPLAV_TEST(checksCorpus, "имена и типы: корпус, библиоте
             continue;
         }
         ++checked;
-        const std::string actual = resolved(context.root(), context.root() / pathFromUtf8(file.name));
+        const std::string actual = resolved(context.root(), context.root() / pathFromUtf8(file.name), false);
         if (!actual.empty())
         {
             context.fail(file.name + ":\n" + actual);
         }
     }
     context.expect(checked > 600, "проверено больше 600 файлов");
+}
+
+SPLAV_TEST(checksMemoryExamples, "память: злые примеры С04xx дают ровно свой .диаг, двойники чисты")
+{
+    context.expectEqual(
+        compareExamples(context, MEMORY_EXAMPLES), EXPECTED_MEMORY_EXAMPLES, "число злых примеров памяти");
+}
+
+SPLAV_TEST(reportsMemoryInEnglish, "память: `--язык=en` переводит сообщения и примечания")
+{
+    const std::filesystem::path file =
+        context.root() / pathFromUtf8(MEMORY_EXAMPLES) / pathFromUtf8("09-сокетПослеЗапуска.спл");
+    Program program(findPackageRoot(file), context.root() / pathFromUtf8("библиотека"));
+    Module* module = program.loadEntry(file);
+    const std::vector<Report> reports =
+        memory::checkMemory(program, *module, context.root() / pathFromUtf8(C_HEADER_IMAGES), Language::English);
+    context.expectEqual(reports.size(), size_t{1}, "одна ошибка");
+    if (!reports.empty())
+    {
+        context.expectEqual(renderReport(reports.front(), module->source, Language::English),
+            std::string("18:21 error С0410 «соединение»: value `соединение` has already been moved into a task\n"
+                        "  17:30 note «соединение»: moved here: `запуск` moves arguments into the task"),
+            "английский вывод");
+    }
+}
+
+SPLAV_TEST(checksMemoryOfCorpus, "память: модули пяти программ корпуса и библиотеки без ошибок")
+{
+    size_t checked = 0;
+    std::vector<std::filesystem::path> files;
+    for (std::string_view package : CORPUS_PACKAGES)
+    {
+        const std::filesystem::path directory = context.root() / pathFromUtf8("корпус") / pathFromUtf8(package);
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(directory))
+        {
+            files.push_back(entry.path());
+        }
+    }
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(context.root() / pathFromUtf8("библиотека")))
+    {
+        files.push_back(entry.path());
+    }
+    std::sort(files.begin(), files.end());
+    for (const std::filesystem::path& file : files)
+    {
+        const std::string name = utf8FromPath(file.filename());
+        if (utf8FromPath(file.extension()) != ".спл" || name == "пакет.спл" || name == "сборка.спл")
+        {
+            continue;
+        }
+        ++checked;
+        const std::string actual = resolved(context.root(), file);
+        if (!actual.empty())
+        {
+            context.fail(utf8FromPath(file) + ":\n" + actual);
+        }
+    }
+    context.expect(checked >= 25, "проверено не меньше 25 модулей");
 }
 
 SPLAV_TEST(respellsYoToDeclaration, "имена: е и ё приводятся к написанию объявления")

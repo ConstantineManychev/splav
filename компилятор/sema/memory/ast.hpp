@@ -119,6 +119,7 @@ struct Node
 {
     Kind kind = Kind::Module;
     uint32_t first = 0;
+    uint32_t firstEnd = 0;
     uint32_t last = 0;
     uint32_t lastStart = 0;
     uint32_t line = 0;
@@ -169,6 +170,7 @@ struct Node
     std::vector<std::string> path;
 
     Token lastToken(std::string_view sourceText) const;
+    Token firstToken(std::string_view sourceText) const;
 };
 
 class Tree

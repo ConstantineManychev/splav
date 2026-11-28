@@ -5,6 +5,7 @@
 #include "interp/interpreter.hpp"
 #include "sema/checker.hpp"
 #include "sema/memory/ast.hpp"
+#include "sema/memory/check.hpp"
 #include "sema/names.hpp"
 #include "sema/program.hpp"
 #include "support/file_io.hpp"
@@ -132,15 +133,37 @@ ParseMode modeFor(const Options& options, const std::string& path)
     return manifest ? ParseMode::Manifest : ParseMode::Module;
 }
 
-Program programFor(const Options& options, const std::filesystem::path& file)
+std::optional<std::filesystem::path> libraryFor(const Options& options, const std::filesystem::path& file)
 {
-    std::optional<std::filesystem::path> library =
-        options.library ? std::optional(pathFromUtf8(*options.library)) : findLibraryRoot(file.parent_path());
+    std::optional<std::filesystem::path> library = options.library
+        ? std::optional(pathFromUtf8(*options.library))
+        : findLibraryRoot(std::filesystem::absolute(file).parent_path());
     if (!library)
     {
         library = findLibraryRoot(std::filesystem::current_path());
     }
-    return Program(findPackageRoot(file), library);
+    return library;
+}
+
+Program programFor(const Options& options, const std::filesystem::path& file)
+{
+    return Program(findPackageRoot(file), libraryFor(options, file));
+}
+
+std::optional<std::filesystem::path> snapshotsFor(const Options& options, const std::filesystem::path& file)
+{
+    const std::optional<std::filesystem::path> library = libraryFor(options, file);
+    if (!library)
+    {
+        return std::nullopt;
+    }
+    const std::filesystem::path snapshots =
+        std::filesystem::absolute(*library).parent_path() / pathFromUtf8("модель") / pathFromUtf8("заголовки");
+    if (!std::filesystem::is_directory(snapshots))
+    {
+        return std::nullopt;
+    }
+    return snapshots;
 }
 
 bool reportNames(const Options& options, const std::string& path)
@@ -156,6 +179,10 @@ bool reportNames(const Options& options, const std::string& path)
     if (reports.empty())
     {
         reports = checkTypes(program, *module, options.language, makeComptimeEvaluator);
+    }
+    if (reports.empty())
+    {
+        reports = memory::checkMemory(program, *module, snapshotsFor(options, file), options.language);
     }
     for (const Report& report : reports)
     {

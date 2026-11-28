@@ -3,6 +3,7 @@
 #include "syntax/diagnostic.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,7 @@ struct Report
     uint32_t length;
     std::string message;
     std::vector<ReportNote> notes;
+    std::optional<std::string> anchor = std::nullopt;
 };
 
 std::string renderReport(const Report& report, std::string_view source, Language language);

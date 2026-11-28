@@ -165,6 +165,7 @@ private:
         if (const std::optional<SyntaxToken> first = firstTokenOf(view))
         {
             place(node, first->offset);
+            node.firstEnd = first->end();
         }
         if (const std::optional<SyntaxToken> last = lastTokenOf(view))
         {
@@ -213,6 +214,7 @@ private:
             if (first)
             {
                 place(node, first->offset);
+                node.firstEnd = first->end();
             }
             return;
         }
@@ -766,6 +768,7 @@ private:
         Node& node = start(Kind::If, view);
         node.comptime = view.hasToken(KwComptime);
         place(node, view.token(KwIf)->offset);
+        node.firstEnd = view.token(KwIf)->end();
         const std::vector<SyntaxNodeView> parts = view.nodes();
         node.condition = expression(parts[0]);
         node.then = parts.size() > 1 ? block(parts[1]) : nullptr;
@@ -962,6 +965,7 @@ private:
             {
                 Node& node = tree.make(Kind::Cast);
                 place(node, value->first);
+                node.firstEnd = value->firstEnd;
                 node.value = value;
                 node.type = type(parts[index]);
                 finishAt(node, *node.type);
@@ -1064,6 +1068,7 @@ private:
             }
             Node& node = tree.make(kind);
             place(node, left->first);
+            node.firstEnd = left->firstEnd;
             node.left = left;
             node.right = operand;
             node.op = op;
@@ -1304,6 +1309,7 @@ private:
     {
         Node& node = tree.make(Kind::Literal);
         place(node, tokens[index].offset);
+        node.firstEnd = tokens[index].end();
         std::string prefix;
         if (tokens[index].kind == Minus)
         {
@@ -1416,6 +1422,11 @@ private:
 
     Tree& tree;
 };
+
+Token Node::firstToken(std::string_view sourceText) const
+{
+    return Token{first, firstEnd, std::string(sourceText.substr(first, firstEnd - first))};
+}
 
 Token Node::lastToken(std::string_view sourceText) const
 {
