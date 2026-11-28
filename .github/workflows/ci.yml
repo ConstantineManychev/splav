@@ -83,8 +83,14 @@ jobs:
               "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             }
           }
+          if ('${{ matrix.name }}' -eq 'windows-clang') {
+            $clang = Join-Path $root 'VC\Tools\Llvm\x64\bin\clang++.exe'
+            if (-not (Test-Path $clang)) { throw "в Visual Studio нет clang: $clang" }
+            & $clang --version
+            "SPLAV_CXX=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
       - name: Настройка в каталоге с кириллическим именем
-        run: cmake -S . -B сборка/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DSPLAV_WERROR=ON
+        run: cmake -S . -B сборка/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_COMPILER=${{ env.SPLAV_CXX || matrix.cxx }}" -DSPLAV_WERROR=ON
       - name: Сборка
         run: cmake --build сборка/ci
       - name: Повторная сборка ничего не делает
