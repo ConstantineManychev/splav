@@ -1522,6 +1522,10 @@ Value Analysis::callMethod(PlacePtr target, const std::string& name, const std::
     {
         return regionMethod(target, name, arguments, node);
     }
+    if (inner->kind == TypeKind::TypeParameter || (inner->kind == TypeKind::Unknown && inner->name == "дин"))
+    {
+        return traitMethod(target, arguments, node);
+    }
     if (inner->simple("указатель") && name == "доНуля")
     {
         const Value pointer = read(target, node->function->object, "чтение");
@@ -1586,6 +1590,23 @@ Value Analysis::sliceMethod(PlacePtr target, const std::string& name, const std:
         return make(simpleType("указатель"), node, at->number);
     }
     throw Unsupported{"метод среза " + name};
+}
+
+Value Analysis::traitMethod(PlacePtr target, const std::vector<const Node*>& arguments, const Node* node)
+{
+    const Value receiver = read(target, node->function->object, "чтение");
+    std::vector<Value> values;
+    for (const Node* argument : arguments)
+    {
+        values.push_back(evaluate(argument));
+    }
+    Point* at = point(PointKind::Call, siteOf(node));
+    hold(receiver, at->number);
+    for (const Value& value : values)
+    {
+        hold(value, at->number);
+    }
+    return make(unknownType("типаж"), node, at->number);
 }
 
 Value Analysis::regionMethod(

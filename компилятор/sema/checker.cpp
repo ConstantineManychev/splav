@@ -27,6 +27,8 @@ namespace
 
 using enum SyntaxKind;
 
+constexpr std::string_view DYN_MARK = "дин";
+
 struct LocalInfo
 {
     TypePtr type;
@@ -37,6 +39,7 @@ struct TypeContext
     SourceModule* module = nullptr;
     std::map<std::string, TypePtr> substitution;
     TypePtr selfType;
+    std::map<std::string, std::vector<TypePtr>> bounds = {};
 };
 
 enum class Denotes
@@ -213,9 +216,52 @@ private:
             const std::vector<SyntaxNodeView> parts = node.nodes();
             return parts.empty() ? unknownType() : resolveType(parts.front(), context);
         }
+        case FunctionExpr:
+            return functionTypeOf(node, context);
+        case DynType:
+        {
+            const std::vector<SyntaxNodeView> parts = node.nodes();
+            const TypePtr trait = parts.empty() ? unknownType() : resolveType(parts.back(), context);
+            if (!trait || trait->kind != TypeKind::Named || trait->decl->kind != DeclKind::Trait)
+            {
+                return unknownType();
+            }
+            auto erased = std::make_shared<Type>(*trait);
+            erased->builtin = std::string(DYN_MARK);
+            return erased;
+        }
         default:
             return unknownType();
         }
+    }
+
+    TypePtr functionTypeOf(const SyntaxNodeView& node, const TypeContext& context)
+    {
+        auto type = std::make_shared<Type>();
+        type->kind = TypeKind::Function;
+        bool afterArrow = false;
+        node.forEachChild([&](const SyntaxNodeView& child, const std::optional<SyntaxToken>& token)
+        {
+            if (token)
+            {
+                afterArrow = afterArrow || token->kind == Arrow;
+                return;
+            }
+            if (child.kind() == FunctionParam)
+            {
+                const std::vector<SyntaxNodeView> parts = child.nodes();
+                type->arguments.push_back(parts.empty() ? unknownType() : resolveType(parts.back(), context));
+            }
+            else if (afterArrow && !type->inner)
+            {
+                type->inner = resolveType(child, context);
+            }
+        });
+        if (!type->inner)
+        {
+            type->inner = builtinType("пусто");
+        }
+        return type;
     }
 
     TypePtr aliasedType(const SyntaxNodeView& constant, const TypeContext& context)
@@ -381,6 +427,36 @@ private:
                     + say("` не реализует типаж `", "` does not implement trait `") + bound->decl->display
                     + say("`, которого требует параметр `", "` required by parameter `")
                     + decl->parameterDisplays[index] + say("` типа `", "` of type `") + decl->display + "`");
+        }
+    }
+
+    void checkFunctionBounds(const FunctionInfo& function,
+        const std::vector<std::pair<std::string, SyntaxNodeView>>& parameters, const TypeContext& context,
+        const std::map<std::string, SyntaxNodeView>& sources)
+    {
+        for (const auto& [key, parameter] : parameters)
+        {
+            const auto source = sources.find(key);
+            const auto argument = context.substitution.find(key);
+            const std::vector<SyntaxNodeView> parts = parameter.nodes();
+            if (source == sources.end() || argument == context.substitution.end() || parts.empty()
+                || !isKnown(argument->second))
+            {
+                continue;
+            }
+            const TypePtr bound = resolveType(parts.front(), TypeContext{function.module, {}, nullptr, {}});
+            if (!bound || bound->kind != TypeKind::Named || bound->decl->kind != DeclKind::Trait
+                || implements(argument->second, bound->decl))
+            {
+                continue;
+            }
+            const std::optional<SyntaxToken> name = parameter.token(Identifier);
+            reportNode(312, source->second,
+                say("тип `", "type `") + show(argument->second)
+                    + say("` не реализует типаж `", "` does not implement trait `") + bound->decl->display
+                    + say("`, которого требует параметр `", "` required by parameter `")
+                    + (name ? normalizedName(name->text) : std::string()) + say("` функции `", "` of function `")
+                    + function.display + "`");
         }
     }
 
@@ -651,6 +727,7 @@ private:
         uint32_t nameLength = 0;
         bool open = false;
         bool known = true;
+        bool checkResult = false;
         SyntaxNodeView resultNode;
     };
 
@@ -699,6 +776,7 @@ private:
                         const TypePtr type = parameterType(normalizedName(parameterName->text));
                         context.substitution[nameKey(parameterName->text)] = type;
                         arguments.push_back(type);
+                        recordBound(parameter, type, context);
                     }
                 }
             }
@@ -764,6 +842,7 @@ private:
                 const TypePtr type = parameterType(normalizedName(name->text));
                 context.substitution[nameKey(name->text)] = type;
                 scopes.back()[nameKey(name->text)] = LocalInfo{makeMeta(type)};
+                recordBound(parameter, type, context);
                 continue;
             }
             const std::vector<SyntaxNodeView> parts = parameter.nodes();
@@ -772,6 +851,20 @@ private:
             scopes.back()[nameKey(name->text)] = LocalInfo{type};
         }
         (void)selfType;
+    }
+
+    void recordBound(const SyntaxNodeView& parameter, const TypePtr& type, TypeContext& context)
+    {
+        const std::vector<SyntaxNodeView> parts = parameter.nodes();
+        if (parts.empty())
+        {
+            return;
+        }
+        const TypePtr bound = resolveType(parts.front(), context);
+        if (bound && bound->kind == TypeKind::Named && bound->decl->kind == DeclKind::Trait)
+        {
+            context.bounds[type->builtin].push_back(bound);
+        }
     }
 
     TypePtr makeMeta(const TypePtr& inner) const
@@ -1111,17 +1204,44 @@ private:
         }
         const FunctionScope& function = functions.back();
         const TypePtr value = infer(parts.front(), function.result);
-        if (!function.resultNode)
+        if (!function.resultNode && !function.checkResult)
         {
             return;
         }
         expectCompatible(value, function.result, parts.front(), function.resultNode,
-            say("тип результата объявлен здесь", "the result type is declared here"));
+            function.resultNode ? say("тип результата объявлен здесь", "the result type is declared here") : "");
     }
 
-    bool compatible(const TypePtr& actual, const TypePtr& expected) const
+    static bool scalarType(const TypePtr& type)
     {
-        if (!isKnown(actual) || !isKnown(expected) || actual->kind == TypeKind::Never)
+        return type->kind == TypeKind::Integer || type->kind == TypeKind::Float || type->kind == TypeKind::Bool
+            || type->kind == TypeKind::Char || type->kind == TypeKind::Str;
+    }
+
+    bool compatible(const TypePtr& given, const TypePtr& wanted) const
+    {
+        const TypePtr actual = refined(given);
+        const TypePtr expected = refined(wanted);
+        if (!actual || !expected || actual->kind == TypeKind::Never)
+        {
+            return true;
+        }
+        if (openComptime > 0 && (actual->kind == TypeKind::Parameter || expected->kind == TypeKind::Parameter))
+        {
+            return true;
+        }
+        const bool actualParameter = actual->kind == TypeKind::Parameter;
+        const bool expectedParameter = expected->kind == TypeKind::Parameter;
+        if (actualParameter && expectedParameter)
+        {
+            return actual->builtin == expected->builtin;
+        }
+        if (actualParameter || expectedParameter)
+        {
+            const TypePtr& other = actualParameter ? expected : actual;
+            return !(scalarType(other) || (other->kind == TypeKind::Named && isKnown(other) && other->builtin.empty()));
+        }
+        if (!isKnown(actual) || !isKnown(expected))
         {
             return true;
         }
@@ -1142,9 +1262,10 @@ private:
             return type->kind == TypeKind::Integer || type->kind == TypeKind::Float || type->kind == TypeKind::Bool
                 || type->kind == TypeKind::Char || type->kind == TypeKind::Str;
         }(actual);
-        const bool expectedScalar = expected->kind == TypeKind::Integer || expected->kind == TypeKind::Float
-            || expected->kind == TypeKind::Bool || expected->kind == TypeKind::Char || expected->kind == TypeKind::Str;
-        return !(scalar && expectedScalar);
+        const bool expectedScalar = scalarType(expected);
+        const bool actualNamed = actual->kind == TypeKind::Named && actual->builtin.empty();
+        const bool expectedNamed = expected->kind == TypeKind::Named && expected->builtin.empty();
+        return !(scalar && expectedScalar) && !(actualNamed && expectedScalar) && !(scalar && expectedNamed);
     }
 
     void expectCompatible(const TypePtr& actual, const TypePtr& expected, const SyntaxNodeView& node,
@@ -1209,13 +1330,28 @@ private:
             }
             return;
         }
+        const bool comptime = statement.hasToken(KwComptime);
+        const std::optional<std::pair<std::string, TypePtr>> refinement =
+            comptime ? equalityRefinement(statement.child(0)) : std::nullopt;
         scopes.emplace_back();
         bool thenDone = false;
         for (const SyntaxNodeView& child : statement.nodes())
         {
             if (child.kind() == Block)
             {
+                const bool refined = !thenDone && refinement;
+                const bool open = comptime && !refined;
+                if (refined)
+                {
+                    refinements[refinement->first] = refinement->second;
+                }
+                openComptime += open ? 1 : 0;
                 checkBlock(child);
+                openComptime -= open ? 1 : 0;
+                if (refined)
+                {
+                    refinements.erase(refinement->first);
+                }
                 if (!thenDone)
                 {
                     thenDone = true;
@@ -1225,7 +1361,9 @@ private:
             }
             else if (child.kind() == IfStmt)
             {
+                openComptime += comptime ? 1 : 0;
                 checkIf(child);
+                openComptime -= comptime ? 1 : 0;
             }
             else
             {
@@ -1233,6 +1371,49 @@ private:
             }
         }
         scopes.pop_back();
+    }
+
+    std::optional<std::pair<std::string, TypePtr>> equalityRefinement(const SyntaxNodeView& condition)
+    {
+        if (!condition || condition.kind() != ComparisonExpr || !condition.hasToken(EqEq))
+        {
+            return std::nullopt;
+        }
+        const std::vector<SyntaxNodeView> sides = condition.nodes();
+        if (sides.size() != 2)
+        {
+            return std::nullopt;
+        }
+        for (size_t index = 0; index < 2; ++index)
+        {
+            const SyntaxNodeView& name = sides[index];
+            const std::optional<SyntaxToken> identifier =
+                name.kind() == NameExpr ? name.token(Identifier) : std::nullopt;
+            const LocalInfo* found = identifier ? local(nameKey(identifier->text)) : nullptr;
+            if (found == nullptr || !found->type || found->type->kind != TypeKind::Meta || !found->type->inner
+                || found->type->inner->kind != TypeKind::Parameter)
+            {
+                continue;
+            }
+            const TypePtr type = resolveType(sides[1 - index], typeContext);
+            if (isKnown(type))
+            {
+                return std::make_pair(found->type->inner->builtin, type);
+            }
+        }
+        return std::nullopt;
+    }
+
+    TypePtr refined(const TypePtr& type) const
+    {
+        if (type && type->kind == TypeKind::Parameter)
+        {
+            if (const auto found = refinements.find(type->builtin); found != refinements.end())
+            {
+                return found->second;
+            }
+        }
+        return type;
     }
 
     void checkLoop(const SyntaxNodeView& statement)
@@ -1667,8 +1848,7 @@ private:
         case MatchExpr:
             return inferMatch(node, expected);
         case FunctionExpr:
-            inferClosure(node);
-            return unknownType();
+            return inferClosure(node, expected);
         case RangeExpr:
         {
             TypePtr element = unknownType();
@@ -1867,6 +2047,11 @@ private:
                     {
                         return callFunction(*method, node, values, stripped, true, expected);
                     }
+                    if (const std::optional<TraitMethod> viaTrait = traitMethod(stripped, nameKey(member->text)))
+                    {
+                        return callFunction(
+                            *viaTrait->function, node, values, stripped, true, expected, viaTrait->substitution);
+                    }
                     inferArguments(values);
                     return unknownType();
                 }
@@ -1892,6 +2077,21 @@ private:
         {
             inferArguments(values);
             return unknownType();
+        }
+        if (target.kind == Denotes::Value)
+        {
+            const TypePtr function = stripReferences(target.type);
+            if (function && function->kind == TypeKind::Function)
+            {
+                for (size_t index = 0; index < values.size(); ++index)
+                {
+                    const TypePtr declared =
+                        index < function->arguments.size() ? function->arguments[index] : unknownType();
+                    const TypePtr actual = infer(values[index], declared);
+                    expectCompatible(actual, declared, values[index], SyntaxNodeView());
+                }
+                return function->inner ? function->inner : unknownType();
+            }
         }
         inferArguments(values);
         return unknownType();
@@ -1937,11 +2137,64 @@ private:
         return nullptr;
     }
 
+    static bool mentions(const TypePtr& type, const std::set<const Type*>& placeholders)
+    {
+        if (!type)
+        {
+            return false;
+        }
+        if (placeholders.contains(type.get()))
+        {
+            return true;
+        }
+        if (type->inner && mentions(type->inner, placeholders))
+        {
+            return true;
+        }
+        return std::any_of(type->arguments.begin(), type->arguments.end(),
+            [&](const TypePtr& argument) { return mentions(argument, placeholders); });
+    }
+
+    void unify(const TypePtr& pattern, const TypePtr& actual, const std::map<const Type*, std::string>& keys,
+        std::map<std::string, TypePtr>& substitution, std::map<std::string, SyntaxNodeView>& sources,
+        const SyntaxNodeView& source)
+    {
+        if (!pattern || !actual)
+        {
+            return;
+        }
+        if (const auto key = keys.find(pattern.get()); key != keys.end())
+        {
+            if (substitution[key->second].get() == pattern.get() && isKnown(actual) && actual->kind != TypeKind::Never)
+            {
+                substitution[key->second] = settled(actual);
+                sources[key->second] = source;
+            }
+            return;
+        }
+        const TypePtr target = actual->kind == TypeKind::Reference && pattern->kind != TypeKind::Reference
+            ? stripReferences(actual)
+            : actual;
+        if (pattern->kind != target->kind || pattern->decl != target->decl)
+        {
+            return;
+        }
+        if (pattern->inner && target->inner)
+        {
+            unify(pattern->inner, target->inner, keys, substitution, sources, source);
+        }
+        for (size_t index = 0; index < pattern->arguments.size() && index < target->arguments.size(); ++index)
+        {
+            unify(pattern->arguments[index], target->arguments[index], keys, substitution, sources, source);
+        }
+    }
+
     TypePtr callFunction(const FunctionInfo& function, const SyntaxNodeView& call,
-        const std::vector<SyntaxNodeView>& values, const TypePtr& receiver, bool instance, const TypePtr& expected)
+        const std::vector<SyntaxNodeView>& values, const TypePtr& receiver, bool instance, const TypePtr& expected,
+        const std::map<std::string, TypePtr>& extra = {})
     {
         (void)expected;
-        TypeContext context{function.module, {}, receiver};
+        TypeContext context{function.module, extra, receiver, {}};
         for (size_t index = 0; index < function.ownerParameters.size(); ++index)
         {
             const bool known = receiver && receiver->kind == TypeKind::Named && index < receiver->arguments.size();
@@ -1964,21 +2217,34 @@ private:
             comptime += parameter.hasToken(KwComptime) ? 1 : 0;
         }
         const bool explicitTypes = values.size() == parameters.size() && comptime > 0;
+        std::map<const Type*, std::string> placeholderKeys;
+        std::set<const Type*> placeholders;
+        std::map<std::string, SyntaxNodeView> sources;
+        std::vector<std::pair<std::string, SyntaxNodeView>> comptimeParameters;
         size_t valueIndex = 0;
         for (const SyntaxNodeView& parameter : parameters)
         {
             const std::optional<SyntaxToken> name = parameter.token(Identifier);
             if (parameter.hasToken(KwComptime))
             {
-                TypePtr bound = unknownType();
+                if (!name)
+                {
+                    continue;
+                }
+                const std::string key = nameKey(name->text);
+                comptimeParameters.emplace_back(key, parameter);
                 if (explicitTypes && valueIndex < values.size())
                 {
-                    bound = resolveType(values[valueIndex], typeContext);
+                    context.substitution[key] = resolveType(values[valueIndex], typeContext);
+                    sources[key] = values[valueIndex];
                     ++valueIndex;
                 }
-                if (name)
+                else
                 {
-                    context.substitution[nameKey(name->text)] = bound;
+                    const TypePtr placeholder = parameterType(normalizedName(name->text));
+                    context.substitution[key] = placeholder;
+                    placeholderKeys[placeholder.get()] = key;
+                    placeholders.insert(placeholder.get());
                 }
                 continue;
             }
@@ -1996,13 +2262,30 @@ private:
             }
             const std::vector<SyntaxNodeView> parts = parameter.nodes();
             const TypePtr declared = parts.empty() ? unknownType() : resolveType(parts.front(), context);
-            infer(values[valueIndex], declared);
+            if (mentions(declared, placeholders))
+            {
+                const TypePtr actual = infer(values[valueIndex], unknownType());
+                unify(declared, actual, placeholderKeys, context.substitution, sources, values[valueIndex]);
+            }
+            else
+            {
+                const TypePtr actual = infer(values[valueIndex], declared);
+                expectCompatible(actual, declared, values[valueIndex], SyntaxNodeView());
+            }
             ++valueIndex;
         }
         for (; valueIndex < values.size(); ++valueIndex)
         {
             infer(values[valueIndex], unknownType());
         }
+        for (const auto& [placeholder, key] : placeholderKeys)
+        {
+            if (context.substitution[key].get() == placeholder)
+            {
+                context.substitution[key] = unknownType();
+            }
+        }
+        checkFunctionBounds(function, comptimeParameters, context, sources);
         (void)instance;
         if (function.requiresRegion && !regionContext && !functions.empty())
         {
@@ -2035,6 +2318,51 @@ private:
         return result;
     }
 
+    static std::string_view operatorMethod(SyntaxKind kind)
+    {
+        switch (kind)
+        {
+        case Plus:
+            return "сложить";
+        case Minus:
+            return "вычесть";
+        case Star:
+            return "умножить";
+        case Slash:
+            return "разделить";
+        case Percent:
+            return "остаток";
+        default:
+            return {};
+        }
+    }
+
+    std::optional<TypePtr> applyOperator(
+        const TypePtr& left, SyntaxKind kind, const SyntaxNodeView& operand, const SyntaxNodeView& node)
+    {
+        const TypePtr receiver = stripReferences(left);
+        const std::string_view name = operatorMethod(kind);
+        if (!receiver || name.empty() || !(receiver->kind == TypeKind::Named || receiver->kind == TypeKind::Parameter))
+        {
+            return std::nullopt;
+        }
+        const std::string key = nameKey(name);
+        if (receiver->kind == TypeKind::Named)
+        {
+            if (const FunctionInfo* method = declarations.method(receiver->decl, "", key))
+            {
+                return callFunction(*method, node, {operand}, receiver, true, unknownType());
+            }
+        }
+        if (const std::optional<TraitMethod> viaTrait = traitMethod(receiver, key))
+        {
+            return callFunction(
+                *viaTrait->function, node, {operand}, receiver, true, unknownType(), viaTrait->substitution);
+        }
+        infer(operand, unknownType());
+        return unknownType();
+    }
+
     TypePtr inferBinary(const SyntaxNodeView& node, const TypePtr& expected)
     {
         const std::vector<SyntaxNodeView> operands = node.nodes();
@@ -2042,11 +2370,18 @@ private:
         {
             return unknownType();
         }
+        const std::vector<SyntaxToken> operators = node.tokens();
         const bool shift = node.hasToken(Shl) || node.hasToken(Shr);
         const TypePtr hint = expected && isNumeric(expected) ? expected : unknownType();
         TypePtr left = infer(operands.front(), hint);
         for (size_t index = 1; index < operands.size(); ++index)
         {
+            const SyntaxKind kind = index - 1 < operators.size() ? operators[index - 1].kind : Plus;
+            if (const std::optional<TypePtr> applied = applyOperator(left, kind, operands[index], node))
+            {
+                left = *applied;
+                continue;
+            }
             const TypePtr anchor = isNumeric(left) ? left : hint;
             const TypePtr right = infer(operands[index], shift ? unknownType() : anchor);
             if (!shift && isNumeric(left) && isNumeric(right) && left->builtin != right->builtin)
@@ -2408,38 +2743,166 @@ private:
         }
     }
 
-    void inferClosure(const SyntaxNodeView& node)
+    TypePtr inferClosure(const SyntaxNodeView& node, const TypePtr& expected)
     {
+        const TypePtr wanted = stripReferences(expected);
+        const TypePtr signature = wanted && wanted->kind == TypeKind::Function ? wanted : nullptr;
         scopes.emplace_back();
         FunctionScope closure;
-        closure.result = unknownType();
+        closure.result = signature && signature->inner ? signature->inner : unknownType();
+        closure.checkResult = signature != nullptr;
         closure.name = functions.empty() ? std::string() : functions.back().name;
         closure.nameOffset = functions.empty() ? 0 : functions.back().nameOffset;
         closure.nameLength = functions.empty() ? 0 : functions.back().nameLength;
         closure.open = !functions.empty() && functions.back().open;
-        functions.push_back(closure);
-        for (const SyntaxNodeView& child : node.nodes())
+        auto type = std::make_shared<Type>();
+        type->kind = TypeKind::Function;
+        size_t index = 0;
+        bool afterArrow = false;
+        bool afterFatArrow = false;
+        std::vector<SyntaxNodeView> bodies;
+        node.forEachChild([&](const SyntaxNodeView& child, const std::optional<SyntaxToken>& token)
         {
+            if (token)
+            {
+                afterArrow = afterArrow || token->kind == Arrow;
+                afterFatArrow = afterFatArrow || token->kind == FatArrow;
+                return;
+            }
             if (child.kind() == FunctionParam)
             {
                 const std::optional<SyntaxToken> name = child.token(Identifier);
                 const std::vector<SyntaxNodeView> parts = child.nodes();
+                TypePtr declared = unknownType();
+                if (!parts.empty())
+                {
+                    declared = resolveType(parts.back(), typeContext);
+                }
+                else if (signature && index < signature->arguments.size())
+                {
+                    declared = signature->arguments[index];
+                }
                 if (name && child.hasToken(Colon))
                 {
-                    bind(*name, parts.empty() ? unknownType() : resolveType(parts.front(), typeContext));
+                    bind(*name, declared);
                 }
+                type->arguments.push_back(declared);
+                ++index;
+                return;
             }
-            else if (child.kind() == Block)
+            if (child.kind() == Block || afterFatArrow)
             {
-                checkBlock(child);
+                bodies.push_back(child);
+                return;
             }
-            else if (isExpressionKind(child))
+            if (afterArrow)
             {
-                infer(child, unknownType());
+                closure.result = resolveType(child, typeContext);
+                closure.checkResult = true;
+            }
+        });
+        functions.push_back(closure);
+        TypePtr result = closure.result;
+        for (const SyntaxNodeView& body : bodies)
+        {
+            if (body.kind() == Block)
+            {
+                checkBlock(body);
+                continue;
+            }
+            const TypePtr value = infer(body, closure.result);
+            if (closure.checkResult)
+            {
+                expectCompatible(value, closure.result, body, SyntaxNodeView());
+            }
+            if (!isKnown(result))
+            {
+                result = settled(value);
             }
         }
         functions.pop_back();
         scopes.pop_back();
+        type->inner = result ? result : unknownType();
+        return referenceTo(type, false);
+    }
+
+    struct TraitMethod
+    {
+        const FunctionInfo* function = nullptr;
+        std::map<std::string, TypePtr> substitution;
+    };
+
+    std::optional<TraitMethod> traitMethod(const TypePtr& receiver, const std::string& key)
+    {
+        std::vector<TypePtr> traits;
+        if (receiver && receiver->kind == TypeKind::Parameter)
+        {
+            if (const auto found = typeContext.bounds.find(receiver->builtin); found != typeContext.bounds.end())
+            {
+                traits = found->second;
+            }
+        }
+        else if (receiver && receiver->kind == TypeKind::Named && receiver->builtin == DYN_MARK)
+        {
+            traits.push_back(receiver);
+        }
+        for (const TypePtr& trait : traits)
+        {
+            const TypeDecl* decl = trait->decl;
+            const SyntaxNodeView list = decl->node.node(SignatureList);
+            if (!list)
+            {
+                continue;
+            }
+            for (const SyntaxNodeView& signature : list.nodes())
+            {
+                std::optional<SyntaxToken> name;
+                for (const SyntaxToken& token : signature.tokens())
+                {
+                    if (token.kind == Identifier)
+                    {
+                        name = token;
+                        break;
+                    }
+                }
+                if (!name || nameKey(name->text) != key)
+                {
+                    continue;
+                }
+                TraitMethod method;
+                const auto cached = traitFunctions.find(signature.offset());
+                if (cached != traitFunctions.end())
+                {
+                    method.function = cached->second;
+                }
+                else
+                {
+                    FunctionInfo& info = traitFunctionStore.emplace_back();
+                    info.key = key;
+                    info.display = normalizedName(name->text);
+                    info.module = decl->module;
+                    info.item = signature;
+                    info.signature = signature;
+                    info.requiresRegion = requiresRegion(signature);
+                    traitFunctions[signature.offset()] = &info;
+                    method.function = &info;
+                }
+                const SyntaxNodeView parameters = decl->node.node(ComptimeParamList);
+                const std::vector<SyntaxNodeView> declared =
+                    parameters ? parameters.nodes() : std::vector<SyntaxNodeView>();
+                for (size_t index = 0; index < decl->parameters.size(); ++index)
+                {
+                    TypePtr argument = index < trait->arguments.size() ? trait->arguments[index] : unknownType();
+                    if (!isKnown(argument) && index < declared.size() && declared[index].hasToken(Eq))
+                    {
+                        argument = receiver;
+                    }
+                    method.substitution[decl->parameters[index]] = argument;
+                }
+                return method;
+            }
+        }
+        return std::nullopt;
     }
 
     Program& program;
@@ -2454,6 +2917,10 @@ private:
     std::set<std::string> reportedBounds;
     std::set<uint32_t> aliasesInProgress;
     std::unique_ptr<ComptimeEvaluator> evaluator;
+    std::map<std::string, TypePtr> refinements;
+    int openComptime = 0;
+    std::deque<FunctionInfo> traitFunctionStore;
+    std::map<uint32_t, const FunctionInfo*> traitFunctions;
 };
 
 }

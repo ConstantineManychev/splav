@@ -25,7 +25,7 @@ constexpr std::string_view C_HEADER_IMAGES = "модель/заголовки";
 constexpr std::string_view FIXED_TWIN_SUFFIX = ".верно.спл";
 constexpr std::string_view DIAGNOSTICS_EXTENSION = ".диаг";
 constexpr size_t EXPECTED_NAME_EXAMPLES = 11;
-constexpr size_t EXPECTED_TYPE_EXAMPLES = 17;
+constexpr size_t EXPECTED_TYPE_EXAMPLES = 23;
 constexpr size_t EXPECTED_MEMORY_EXAMPLES = 47;
 constexpr std::string_view CORPUS_PACKAGES[] = {"json", "эхо", "частицы", "ecs", "сжать"};
 

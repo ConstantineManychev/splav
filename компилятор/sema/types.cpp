@@ -217,7 +217,8 @@ std::string typeText(const TypePtr& type, const Module* context, const Module* p
         {
             text = lastSegment(type->decl->module->name) + "." + text;
         }
-        return type->arguments.empty() ? text : text + "(" + listText(type->arguments, context, prelude) + ")";
+        text = type->arguments.empty() ? text : text + "(" + listText(type->arguments, context, prelude) + ")";
+        return type->builtin.empty() ? text : type->builtin + " " + text;
     }
     }
     return "?";

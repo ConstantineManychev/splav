@@ -402,6 +402,7 @@ private:
         const Node* node, const TypePtr& expected);
     Value regionMethod(
         PlacePtr place, const std::string& name, const std::vector<const Node*>& arguments, const Node* node);
+    Value traitMethod(PlacePtr place, const std::vector<const Node*>& arguments, const Node* node);
     Value callFunction(FunctionDecl& callee, PlacePtr receiver, const std::vector<const Node*>& arguments,
         const Node* node, const TypePtr& owner, const TypePtr& expected, const std::string& mode = "значение");
     void checkChannelType(const TypePtr& type, const Node* node, FunctionDecl& callee);
