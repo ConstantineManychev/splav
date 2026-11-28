@@ -1,8 +1,11 @@
 #include "sema/memory/check.hpp"
 
+#include "sema/declarations.hpp"
 #include "sema/memory/solver.hpp"
 #include "sema/program.hpp"
 
+#include <map>
+#include <memory>
 #include <set>
 
 namespace splav::memory
@@ -25,13 +28,36 @@ std::set<std::pair<const Region*, const Region*>> keysOf(const std::vector<Contr
 
 }
 
-std::vector<Report> checkMemory(splav::Program& sema, const splav::Module& module,
-    const std::optional<std::filesystem::path>& snapshots, Language language)
+std::vector<Report> checkMemory(splav::Program& sema, splav::Module& module,
+    const std::optional<std::filesystem::path>& snapshots, Language language, const EvaluatorFactory& evaluators)
 {
     try
     {
         Program program(sema, snapshots);
         program.language = language;
+        struct Deciding
+        {
+            std::unique_ptr<Declarations> declarations;
+            std::unique_ptr<ComptimeEvaluator> evaluator;
+        };
+        std::map<Unit*, Deciding> deciding;
+        if (evaluators)
+        {
+            program.decide = [&](Unit& unit, const SyntaxNodeView& condition) -> std::optional<bool>
+            {
+                if (unit.sema == nullptr)
+                {
+                    return std::nullopt;
+                }
+                Deciding& entry = deciding[&unit];
+                if (!entry.evaluator)
+                {
+                    entry.declarations = std::make_unique<Declarations>(sema, *unit.sema);
+                    entry.evaluator = evaluators(sema, *unit.sema, *entry.declarations);
+                }
+                return entry.evaluator ? entry.evaluator->evaluateCondition(condition, *unit.sema) : std::nullopt;
+            };
+        }
         Unit* entry = program.loadModule(module);
         program.prepare();
         std::vector<FunctionDecl*> functions;

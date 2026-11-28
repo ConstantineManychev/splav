@@ -1120,8 +1120,77 @@ void Analysis::jump(const Node* node)
     current = nullptr;
 }
 
+bool Analysis::bound(const std::string& name) const
+{
+    const std::string key = nameKey(name);
+    for (const Scope* scope : scopes)
+    {
+        for (const Binding* binding : scope->bindings)
+        {
+            if (nameKey(binding->name) == key)
+            {
+                return true;
+            }
+        }
+    }
+    return parent != nullptr && parent->bound(name);
+}
+
+bool Analysis::mentionsBindings(const Node* node) const
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    if (node->kind == Kind::Name && node->name && bound(*node->name))
+    {
+        return true;
+    }
+    for (const Node* child : {node->value, node->left, node->right, node->object, node->function, node->operand,
+             node->index, node->from, node->to})
+    {
+        if (mentionsBindings(child))
+        {
+            return true;
+        }
+    }
+    for (const Node* child : node->items)
+    {
+        if (mentionsBindings(child))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<bool> Analysis::comptimeDecision(const Node* node) const
+{
+    if (!node->comptime || !program.decide || !node->syntax || mentionsBindings(node->condition))
+    {
+        return std::nullopt;
+    }
+    return program.decide(*unit, node->syntax);
+}
+
 void Analysis::ifStatement(const Node* node)
 {
+    if (const std::optional<bool> decided = comptimeDecision(node))
+    {
+        if (*decided)
+        {
+            block(node->then);
+        }
+        else if (node->otherwise != nullptr && node->otherwise->kind == Kind::If)
+        {
+            ifStatement(node->otherwise);
+        }
+        else if (node->otherwise != nullptr)
+        {
+            block(node->otherwise);
+        }
+        return;
+    }
     if (node->comptime)
     {
         Point* branching = current;

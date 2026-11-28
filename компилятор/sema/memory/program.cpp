@@ -156,7 +156,7 @@ Unit* Program::load(const std::string& name)
     {
         return existing;
     }
-    const splav::Module* module = sema.find(name);
+    splav::Module* module = sema.find(name);
     if (module == nullptr || !module->root)
     {
         throw ProgramError{"нет модуля " + name};
@@ -164,7 +164,7 @@ Unit* Program::load(const std::string& name)
     return loadSource(name, module->source, module);
 }
 
-Unit* Program::loadModule(const splav::Module& module)
+Unit* Program::loadModule(splav::Module& module)
 {
     if (Unit* existing = unitNamed(module.name))
     {
@@ -173,7 +173,7 @@ Unit* Program::loadModule(const splav::Module& module)
     return loadSource(module.name, module.source, &module);
 }
 
-Unit* Program::loadSource(const std::string& name, const std::string& source, const splav::Module* module)
+Unit* Program::loadSource(const std::string& name, const std::string& source, splav::Module* module)
 {
     Unit& unit = unitStore.emplace_back();
     unit.name = name;

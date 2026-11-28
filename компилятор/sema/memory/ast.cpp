@@ -771,6 +771,7 @@ private:
         node.firstEnd = view.token(KwIf)->end();
         const std::vector<SyntaxNodeView> parts = view.nodes();
         node.condition = expression(parts[0]);
+        node.syntax = parts[0];
         node.then = parts.size() > 1 ? block(parts[1]) : nullptr;
         if (parts.size() > 2)
         {

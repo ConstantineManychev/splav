@@ -197,7 +197,7 @@ struct Unit
     std::string source;
     std::shared_ptr<const GreenNode> green;
     std::unique_ptr<Tree> tree;
-    const splav::Module* sema = nullptr;
+    splav::Module* sema = nullptr;
     Ordered<Unit*> imports;
     Ordered<TypeDecl*> types;
     Ordered<FunctionDecl*> functions;
@@ -232,7 +232,7 @@ public:
     Program(splav::Program& sema, std::optional<std::filesystem::path> snapshots);
 
     Unit* load(const std::string& name);
-    Unit* loadModule(const splav::Module& module);
+    Unit* loadModule(splav::Module& module);
     void prepare();
 
     TypePtr resolveType(const Node* node, const TypeScope& scope, const RegionFor& regionFor, bool field = false,
@@ -253,6 +253,7 @@ public:
     bool english() const;
 
     Language language = Language::Russian;
+    std::function<std::optional<bool>(Unit&, const SyntaxNodeView&)> decide;
 
     RegionPool regions;
     std::vector<Unit*> order;
@@ -260,7 +261,7 @@ public:
     std::vector<DeclarationError> declarationErrors;
 
 private:
-    Unit* loadSource(const std::string& name, const std::string& source, const splav::Module* sema);
+    Unit* loadSource(const std::string& name, const std::string& source, splav::Module* sema);
     void collectDeclarations(Unit& unit);
     bool typeFromFunction(Unit& unit, const Node* item);
     void pin(Unit& unit, const Node* item);

@@ -26,25 +26,30 @@ constexpr std::string_view FIXED_TWIN_SUFFIX = ".верно.спл";
 constexpr std::string_view DIAGNOSTICS_EXTENSION = ".диаг";
 constexpr size_t EXPECTED_NAME_EXAMPLES = 11;
 constexpr size_t EXPECTED_TYPE_EXAMPLES = 23;
-constexpr size_t EXPECTED_MEMORY_EXAMPLES = 47;
+constexpr size_t EXPECTED_MEMORY_EXAMPLES = 48;
+constexpr uint16_t UNUSED_BINDING = 202;
 constexpr std::string_view CORPUS_PACKAGES[] = {"json", "эхо", "частицы", "ecs", "сжать"};
 
-std::string resolved(const std::filesystem::path& root, const std::filesystem::path& file, bool withMemory = true)
+std::string reportedFor(Program& program, Module* module, const std::filesystem::path& root, bool withMemory)
 {
-    Program program(findPackageRoot(file), root / pathFromUtf8("библиотека"));
-    Module* module = program.loadEntry(file);
     if (module == nullptr)
     {
         return "не читается";
     }
     std::vector<Report> reports = resolveNames(program, *module, Language::Russian, makeComptimeEvaluator);
-    if (reports.empty())
+    const bool blocking =
+        std::any_of(reports.begin(), reports.end(), [](const Report& report) { return report.code != UNUSED_BINDING; });
+    if (!blocking)
     {
-        reports = checkTypes(program, *module, Language::Russian, makeComptimeEvaluator);
-    }
-    if (reports.empty() && withMemory)
-    {
-        reports = memory::checkMemory(program, *module, root / pathFromUtf8(C_HEADER_IMAGES));
+        std::vector<Report> later = checkTypes(program, *module, Language::Russian, makeComptimeEvaluator);
+        if (later.empty() && withMemory)
+        {
+            later = memory::checkMemory(
+                program, *module, root / pathFromUtf8(C_HEADER_IMAGES), Language::Russian, makeComptimeEvaluator);
+        }
+        reports.insert(reports.end(), later.begin(), later.end());
+        std::stable_sort(reports.begin(), reports.end(),
+            [](const Report& left, const Report& right) { return left.offset < right.offset; });
     }
     std::string text;
     for (const Report& report : reports)
@@ -52,6 +57,12 @@ std::string resolved(const std::filesystem::path& root, const std::filesystem::p
         text += (text.empty() ? "" : "\n") + renderReport(report, module->source, Language::Russian);
     }
     return text;
+}
+
+std::string resolved(const std::filesystem::path& root, const std::filesystem::path& file, bool withMemory = true)
+{
+    Program program(findPackageRoot(file), root / pathFromUtf8("библиотека"));
+    return reportedFor(program, program.loadEntry(file), root, withMemory);
 }
 
 std::string trimmed(std::string text)
@@ -350,4 +361,72 @@ SPLAV_TEST(checksMatchCoverage, "типы: полнота `выбор` (С0301) 
                     "39:9 ошибка С0302 «Точка { х: 3 }»: ветвь недостижима: все её значения разбирают ветви выше\n"
                     "45:13 ошибка С0301 «выбор»: `выбор` перебирает не все значения: нет ветви для `Отрезок(_, _)`\n"),
         "отчёты о полноте");
+}
+
+SPLAV_TEST(skipsDeadComptimeBranchInMemory, "память: неактивная ветвь `компил если` не проверяется")
+{
+    Program program(context.root(), context.root() / pathFromUtf8("библиотека"));
+    const std::string source = R"(функ мёртвая(значения: []ц32) -> &ц32
+{
+    компил если 1 > 2
+    {
+        запасное: ц32 = 0
+        возврат &запасное
+    }
+    возврат &значения[0]
+}
+
+функ живая(значения: []ц32) -> &ц32
+{
+    компил если 2 > 1
+    {
+        запасное: ц32 = 0
+        возврат &запасное
+    }
+    возврат &значения[0]
+}
+)";
+    Module* module = program.loadSource(source, "проба");
+    const std::vector<Report> reports = memory::checkMemory(
+        program, *module, context.root() / pathFromUtf8(C_HEADER_IMAGES), Language::Russian, makeComptimeEvaluator);
+    std::string text;
+    for (const Report& report : reports)
+    {
+        text += renderReport(report, module->source, Language::Russian) + "\n";
+    }
+    context.expectEqual(text,
+        std::string("16:17 ошибка С0405 «&запасное»: ссылка на локальное место `запасное` покидает функцию\n"
+                    "  16:9 примечание «возврат»: возвращается здесь\n"),
+        "только активная ветвь");
+}
+
+SPLAV_TEST(unusedBindingKeepsChecking, "имена: С0202 не останавливает проверку типов и памяти")
+{
+    Program program(context.root(), context.root() / pathFromUtf8("библиотека"));
+    const std::string source = R"(функ типы() -> ц32
+{
+    лишнее = 1
+    возврат "два"
+}
+
+функ память(значения: []ц32) -> &ц32
+{
+    лишнее = значения.длина
+    запасное: ц32 = 0
+    возврат &запасное
+}
+)";
+    Module* typed = program.loadSource(source.substr(0, source.find("функ память")), "типы");
+    context.expectEqual(reportedFor(program, typed, context.root(), true),
+        std::string("3:5 ошибка С0202 «лишнее»: привязка `лишнее` не использована\n"
+                    "4:13 ошибка С0303 «\"два\"»: ожидался тип `ц32`, а получен `стр`\n"
+                    "  1:16 примечание «ц32»: тип результата объявлен здесь"),
+        "имена и типы");
+    Program memoryProgram(context.root(), context.root() / pathFromUtf8("библиотека"));
+    Module* checked = memoryProgram.loadSource(source.substr(source.find("функ память")), "память");
+    context.expectEqual(reportedFor(memoryProgram, checked, context.root(), true),
+        std::string("3:5 ошибка С0202 «лишнее»: привязка `лишнее` не использована\n"
+                    "5:13 ошибка С0405 «&запасное»: ссылка на локальное место `запасное` покидает функцию\n"
+                    "  5:5 примечание «возврат»: возвращается здесь"),
+        "имена и память");
 }

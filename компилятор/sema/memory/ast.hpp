@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sema/syntax_view.hpp"
 #include "syntax/green.hpp"
 
 #include <cstdint>
@@ -168,6 +169,7 @@ struct Node
     std::vector<Labeled> labeled;
     std::vector<Labeled> named;
     std::vector<std::string> path;
+    SyntaxNodeView syntax;
 
     Token lastToken(std::string_view sourceText) const;
     Token firstToken(std::string_view sourceText) const;

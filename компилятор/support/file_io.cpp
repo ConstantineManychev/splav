@@ -3,12 +3,18 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <system_error>
 
 namespace splav
 {
 
 std::optional<std::string> readFile(const std::filesystem::path& path)
 {
+    std::error_code error;
+    if (std::filesystem::is_directory(path, error))
+    {
+        return std::nullopt;
+    }
     std::ifstream stream(path, std::ios::binary);
     if (!stream)
     {

@@ -324,6 +324,9 @@ private:
     void returnStatement(const Node* node);
     void jump(const Node* node);
     void ifStatement(const Node* node);
+    bool bound(const std::string& name) const;
+    bool mentionsBindings(const Node* node) const;
+    std::optional<bool> comptimeDecision(const Node* node) const;
     void merge(const std::vector<Point*>& ends, const Node* node);
     std::tuple<Point*, Point*, std::vector<std::tuple<std::string, Value, bool>>> condition(const Node* node);
     Point* mergePoint(const std::vector<Point*>& ends, const Node* node);

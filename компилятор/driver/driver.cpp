@@ -47,6 +47,7 @@ struct Options
 };
 
 constexpr std::string_view STANDARD_INPUT = "-";
+constexpr uint16_t UNUSED_BINDING = 202;
 constexpr std::string_view MANIFEST_NAME = "пакет.спл";
 
 Options parseOptions(Arguments arguments)
@@ -166,6 +167,31 @@ std::optional<std::filesystem::path> snapshotsFor(const Options& options, const 
     return snapshots;
 }
 
+bool blocksLaterStages(const std::vector<Report>& reports)
+{
+    return std::any_of(
+        reports.begin(), reports.end(), [](const Report& report) { return report.code != UNUSED_BINDING; });
+}
+
+std::vector<Report> checkedReports(Program& program, Module& module, Language language,
+    const std::optional<std::optional<std::filesystem::path>>& memorySnapshots)
+{
+    std::vector<Report> reports = resolveNames(program, module, language, makeComptimeEvaluator);
+    if (blocksLaterStages(reports))
+    {
+        return reports;
+    }
+    std::vector<Report> later = checkTypes(program, module, language, makeComptimeEvaluator);
+    if (later.empty() && memorySnapshots)
+    {
+        later = memory::checkMemory(program, module, *memorySnapshots, language, makeComptimeEvaluator);
+    }
+    reports.insert(reports.end(), later.begin(), later.end());
+    std::stable_sort(reports.begin(), reports.end(),
+        [](const Report& left, const Report& right) { return left.offset < right.offset; });
+    return reports;
+}
+
 bool reportNames(const Options& options, const std::string& path)
 {
     const std::filesystem::path file = pathFromUtf8(path);
@@ -175,15 +201,7 @@ bool reportNames(const Options& options, const std::string& path)
     {
         return true;
     }
-    std::vector<Report> reports = resolveNames(program, *module, options.language, makeComptimeEvaluator);
-    if (reports.empty())
-    {
-        reports = checkTypes(program, *module, options.language, makeComptimeEvaluator);
-    }
-    if (reports.empty())
-    {
-        reports = memory::checkMemory(program, *module, snapshotsFor(options, file), options.language);
-    }
+    std::vector<Report> reports = checkedReports(program, *module, options.language, snapshotsFor(options, file));
     for (const Report& report : reports)
     {
         writeStandardError(path + ":" + renderReport(report, module->source, options.language) + "\n");
@@ -359,11 +377,7 @@ bool readyToRun(Program& program, const Options& options, Module& module, const 
     {
         return false;
     }
-    std::vector<Report> reports = resolveNames(program, module, options.language, makeComptimeEvaluator);
-    if (reports.empty())
-    {
-        reports = checkTypes(program, module, options.language, makeComptimeEvaluator);
-    }
+    const std::vector<Report> reports = checkedReports(program, module, options.language, std::nullopt);
     for (const Report& report : reports)
     {
         writeStandardError(path + ":" + renderReport(report, module.source, options.language) + "\n");
