@@ -25,8 +25,8 @@ constexpr std::string_view C_HEADER_IMAGES = "модель/заголовки";
 constexpr std::string_view FIXED_TWIN_SUFFIX = ".верно.спл";
 constexpr std::string_view DIAGNOSTICS_EXTENSION = ".диаг";
 constexpr size_t EXPECTED_NAME_EXAMPLES = 11;
-constexpr size_t EXPECTED_TYPE_EXAMPLES = 36;
-constexpr size_t EXPECTED_MEMORY_EXAMPLES = 49;
+constexpr size_t EXPECTED_TYPE_EXAMPLES = 40;
+constexpr size_t EXPECTED_MEMORY_EXAMPLES = 50;
 constexpr uint16_t UNUSED_BINDING = 202;
 constexpr std::string_view CORPUS_PACKAGES[] = {"json", "эхо", "частицы", "ecs", "сжать"};
 
@@ -113,7 +113,7 @@ SPLAV_TEST(resolvesNameExamples, "имена: злые примеры С02xx д�
     context.expectEqual(compareExamples(context, NAME_EXAMPLES), EXPECTED_NAME_EXAMPLES, "число злых примеров имён");
 }
 
-SPLAV_TEST(checksTypeExamples, "типы: злые примеры С0301–С0324 дают ровно свой .диаг, двойники чисты")
+SPLAV_TEST(checksTypeExamples, "типы: злые примеры С0301–С0325 дают ровно свой .диаг, двойники чисты")
 {
     context.expectEqual(compareExamples(context, TYPE_EXAMPLES), EXPECTED_TYPE_EXAMPLES, "число злых примеров типов");
 }

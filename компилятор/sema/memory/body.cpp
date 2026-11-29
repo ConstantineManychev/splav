@@ -95,9 +95,9 @@ std::string Place::description(bool english) const
     return result;
 }
 
-Analysis::Analysis(Program& owner, FunctionDecl& analysed, Findings& reports, Analysis* outer)
+Analysis::Analysis(Program& owner, FunctionDecl& analysed, Findings& reports, Analysis* outer, const TypeMap* instance)
     : program(owner), function(analysed), unit(analysed.unit), source(analysed.unit->source), findings(reports),
-      parent(outer)
+      parent(outer), instanceTypes(instance != nullptr ? *instance : TypeMap{})
 {
 }
 
@@ -552,24 +552,35 @@ void Analysis::run()
     {
         contexts.push_back(function.context);
     }
+    const auto boundType = [&](const std::string& name)
+    {
+        const auto found = instanceTypes.find(nameKey(name));
+        return found != instanceTypes.end() ? found->second : typeParameter(name);
+    };
     for (const Parameter& parameter : function.parameters)
     {
         if (parameter.comptime)
         {
-            typeArguments[nameKey(parameter.name)] = typeParameter(parameter.name);
+            typeArguments[nameKey(parameter.name)] = boundType(parameter.name);
             continue;
         }
-        const TypePtr type = freshCapsules(parameter.type, siteOf(parameter.node), parameter.name);
+        const TypePtr original =
+            instanceTypes.empty() ? parameter.type : substitute(parameter.type, RegionMap{}, &instanceTypes);
+        const TypePtr type = freshCapsules(original, siteOf(parameter.node), parameter.name);
         Binding* binding =
             newBinding(parameter.name, type, parameter.mutableAccess, parameter.node, scope, false, true);
         declare(binding, parameter.node);
-        addKnown(parameter.type);
+        addKnown(original);
     }
     for (const std::string& name : function.ownerParameters)
     {
-        typeArguments[nameKey(name)] = typeParameter(name);
+        typeArguments[nameKey(name)] = boundType(name);
     }
     declaredResult = function.result;
+    if (!instanceTypes.empty() && declaredResult)
+    {
+        declaredResult = substitute(declaredResult, RegionMap{}, &instanceTypes);
+    }
     for (const Node* statement : function.body->items)
     {
         this->statement(statement);

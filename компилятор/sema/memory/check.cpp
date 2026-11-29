@@ -75,6 +75,7 @@ std::vector<Report> checkMemory(splav::Program& sema, splav::Module& module,
         for (int round = 0; round < ROUNDS; ++round)
         {
             findings = Findings{};
+            findings.instances = std::make_shared<InstanceState>();
             for (const DeclarationError& failure : program.declarationErrors)
             {
                 std::vector<Note> notes;

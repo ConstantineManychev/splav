@@ -1,4 +1,5 @@
 #include "sema/memory/body.hpp"
+#include "sema/memory/solver.hpp"
 
 #include "sema/naming.hpp"
 
@@ -1935,7 +1936,203 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
     }
     Value made = make(result, node, at->number);
     made.tracked = tracked && !regionsOf(result).empty();
+    instantiate(callee, types, node);
     return made;
+}
+
+namespace
+{
+
+bool definite(const TypePtr& type)
+{
+    if (!type)
+    {
+        return false;
+    }
+    switch (type->kind)
+    {
+    case TypeKind::Simple:
+    case TypeKind::Arena:
+    case TypeKind::RegValue:
+        return true;
+    case TypeKind::Reference:
+    case TypeKind::Slice:
+    case TypeKind::Array:
+    case TypeKind::Optional:
+        return definite(type->target);
+    case TypeKind::Tuple:
+    case TypeKind::Composite:
+        return std::all_of(type->items.begin(), type->items.end(), definite);
+    case TypeKind::Function:
+        return std::all_of(type->items.begin(), type->items.end(), definite)
+            && (!type->target || definite(type->target));
+    default:
+        return false;
+    }
+}
+
+}
+
+bool Analysis::typeParameterOf(const FunctionDecl& callee, const Parameter& parameter) const
+{
+    const Node* bound = parameter.node != nullptr ? parameter.node->type : nullptr;
+    if (bound == nullptr || bound->kind != Kind::Name || !bound->name)
+    {
+        return false;
+    }
+    if (*bound->name == "тип")
+    {
+        return true;
+    }
+    return callee.unit->traits.contains(*bound->name)
+        || (program.prelude != nullptr && program.prelude->traits.contains(*bound->name));
+}
+
+InstanceState& Analysis::instanceState()
+{
+    if (!findings.instances)
+    {
+        findings.instances = std::make_shared<InstanceState>();
+    }
+    return *findings.instances;
+}
+
+std::vector<Finding> Analysis::checkInstance(FunctionDecl& callee, const TypeMap& types)
+{
+    Findings captured;
+    captured.instances = findings.instances;
+    try
+    {
+        Analysis analysis(program, callee, captured, nullptr, &types);
+        analysis.run();
+        Solver(analysis, captured).run();
+        for (Analysis* nested : captured.nested)
+        {
+            Solver(*nested, captured).run();
+        }
+    }
+    catch (const ProgramError&)
+    {
+    }
+    catch (const Unsupported&)
+    {
+    }
+    return captured.items;
+}
+
+void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Node* call)
+{
+    if (callee.body == nullptr || callee.builtin)
+    {
+        return;
+    }
+    std::vector<std::string> names;
+    for (const Parameter& parameter : callee.parameters)
+    {
+        if (parameter.comptime && typeParameterOf(callee, parameter))
+        {
+            names.push_back(parameter.name);
+        }
+    }
+    names.insert(names.end(), callee.ownerParameters.begin(), callee.ownerParameters.end());
+    if (names.empty())
+    {
+        return;
+    }
+    TypeMap binding;
+    for (const std::string& name : names)
+    {
+        const auto found = types.find(nameKey(name));
+        if (found == types.end() || !definite(found->second) || !regionsOf(found->second).empty())
+        {
+            return;
+        }
+        binding[nameKey(name)] = found->second;
+    }
+    InstanceState& state = instanceState();
+    std::string key = callee.unit->name + ":" + std::to_string(callee.node->first);
+    for (const std::string& name : names)
+    {
+        key += "|" + name + "=" + show(binding[nameKey(name)]);
+    }
+    if (state.started.contains(key))
+    {
+        return;
+    }
+    if (state.depth >= INSTANCE_LIMIT)
+    {
+        error(siteOf(call), 325,
+            say("подстановка `компил`-параметров глубже ", "`компил` substitution is nested deeper than ")
+                + std::to_string(INSTANCE_LIMIT) + say(" уровней: `", " levels: `") + callee.name
+                + say("` подставляет сам себя с растущими типами", "` instantiates itself with growing types"));
+        return;
+    }
+    state.started.insert(key);
+    if (!state.bases.contains(&callee))
+    {
+        state.bases[&callee] = {};
+        ++state.depth;
+        const std::vector<Finding> base = checkInstance(callee, TypeMap{});
+        --state.depth;
+        std::set<std::pair<uint16_t, uint32_t>> keys;
+        for (const Finding& finding : base)
+        {
+            keys.insert({finding.code, finding.site.offset()});
+        }
+        state.bases[&callee] = keys;
+    }
+    const std::set<std::pair<uint16_t, uint32_t>> base = state.bases[&callee];
+    ++state.depth;
+    const std::vector<Finding> found = checkInstance(callee, binding);
+    --state.depth;
+    std::string shown;
+    for (const std::string& name : names)
+    {
+        shown += (shown.empty() ? "`" : ", `") + name + " = " + show(binding[nameKey(name)]) + "`";
+    }
+    for (const Finding& inner : found)
+    {
+        if (base.contains({inner.code, inner.site.offset()}))
+        {
+            continue;
+        }
+        std::string message = inner.code == 325
+            ? inner.message
+            : say("при подстановке ", "with ") + shown + say(" в `", " in `") + callee.name + "`: " + inner.message;
+        std::vector<Note> notes;
+        if (inner.unit == unit)
+        {
+            std::string anchor = inner.anchor;
+            if (anchor.empty() && inner.site.node != nullptr && inner.site.node->kind == Kind::Prefix
+                && inner.site.node->op == "попытка")
+            {
+                anchor = "попытка";
+            }
+            Site place = inner.site;
+            if (!anchor.empty())
+            {
+                const uint32_t offset = inner.site.offset();
+                place = Site{nullptr, Token{offset, offset + static_cast<uint32_t>(anchor.size()), anchor}};
+            }
+            notes.push_back(Note{place, say("здесь в теле `", "here in the body of `") + callee.name + "`", unit});
+            for (const Note& note : inner.notes)
+            {
+                const bool repeated = std::any_of(notes.begin(), notes.end(), [&](const Note& seen)
+                { return seen.site.offset() == note.site.offset() && seen.text == note.text; });
+                if (!repeated)
+                {
+                    notes.push_back(note);
+                }
+            }
+        }
+        else
+        {
+            const auto [line, column] = inner.unit->tree->position(inner.site.offset());
+            message += say(" (модуль `", " (module `") + inner.unit->name + "`, " + std::to_string(line) + ":"
+                + std::to_string(column) + ")";
+        }
+        error(siteOf(call), inner.code, std::move(message), std::move(notes));
+    }
 }
 
 void Analysis::checkChannelType(const TypePtr& type, const Node* node, FunctionDecl& callee)

@@ -285,11 +285,15 @@ Machine::Machine(Program& owner, SourceModule& main, Declarations& shared, const
     initialize();
 }
 
-Cell Machine::evaluateIn(const SyntaxNodeView& expression, SourceModule& module)
+Cell Machine::evaluateIn(const SyntaxNodeView& expression, SourceModule& module, const std::vector<Local>& bindings)
 {
     Frame& context = frames.emplace_back();
     context.module = &module;
     context.scopes.emplace_back();
+    for (const Local& binding : bindings)
+    {
+        context.scopes.back().locals.push_back(binding);
+    }
     SourceModule* const savedModule = currentModule;
     currentModule = &module;
     Cell value = eval(expression);
@@ -302,7 +306,66 @@ void Machine::reset()
 {
     frames.clear();
     depth = 0;
+    steps = 0;
     currentModule = &entryModule;
+}
+
+void Machine::limitSteps(uint64_t budget)
+{
+    stepBudget = budget;
+    steps = 0;
+}
+
+void Machine::tick(const SyntaxNodeView& node, bool statement)
+{
+    if (statement && !frames.empty())
+    {
+        frames.back().offset = node.offset();
+    }
+    if (stepBudget == 0 || ++steps <= stepBudget)
+    {
+        return;
+    }
+    Exhausted exhausted{stepBudget, {}};
+    for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame)
+    {
+        if (frame->function != nullptr)
+        {
+            exhausted.trace.push_back(TraceFrame{frame->function->display, frame->module, frame->offset});
+        }
+    }
+    stepBudget = 0;
+    throw exhausted;
+}
+
+Cell Machine::comptimeValue(const SyntaxNodeView& node, bool constant)
+{
+    if (stepBudget != 0)
+    {
+        return constant ? consume(eval(node)) : eval(node);
+    }
+    limitSteps(COMPTIME_STEP_BUDGET);
+    try
+    {
+        Cell value = constant ? consume(eval(node)) : eval(node);
+        limitSteps(0);
+        return value;
+    }
+    catch (const Exhausted& exhausted)
+    {
+        std::string trace;
+        for (const TraceFrame& frame : exhausted.trace)
+        {
+            trace += (trace.empty() ? "" : " ← ") + frame.function;
+        }
+        panic("вычисление `компил` превысило бюджет в " + std::to_string(exhausted.budget) + " шагов"
+            + (trace.empty() ? std::string() : ": " + trace));
+    }
+    catch (...)
+    {
+        limitSteps(0);
+        throw;
+    }
 }
 
 const std::vector<Local>* Machine::typeArgumentsOf(const TypeDecl* decl) const
@@ -782,7 +845,7 @@ Cell Machine::constant(const Entry& entry, SourceModule* owner)
     context.scopes.emplace_back();
     SourceModule* const savedModule = currentModule;
     currentModule = owner;
-    Cell value = consume(eval(parts.back()));
+    Cell value = comptimeValue(parts.back(), true);
     coerce(value, type, owner);
     currentModule = savedModule;
     frames.pop_back();
@@ -1456,6 +1519,7 @@ void Machine::runDefers(std::vector<SyntaxNodeView> defers)
 Flow Machine::exec(const SyntaxNodeView& statement)
 {
     currentOffset = statement.offset();
+    tick(statement, true);
     switch (statement.kind())
     {
     case BindingStmt:
@@ -2239,6 +2303,7 @@ Cell Machine::patternLiteral(const std::vector<SyntaxToken>& tokens, size_t& pos
 
 Cell Machine::eval(const SyntaxNodeView& node)
 {
+    tick(node, false);
     switch (node.kind())
     {
     case Literal:
@@ -3341,8 +3406,9 @@ Cell Machine::prefix(const SyntaxNodeView& node)
     case KwTry:
         return attempt(parts.front());
     case KwUnsafe:
-    case KwComptime:
         return eval(parts.front());
+    case KwComptime:
+        return comptimeValue(parts.front(), false);
     case Star:
         return dereference(eval(parts.front()));
     case Minus:

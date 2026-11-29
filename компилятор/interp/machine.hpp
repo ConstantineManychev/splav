@@ -39,6 +39,19 @@ struct Escape
     Flow flow;
 };
 
+struct TraceFrame
+{
+    std::string function;
+    Module* module = nullptr;
+    uint32_t offset = 0;
+};
+
+struct Exhausted
+{
+    uint64_t budget = 0;
+    std::vector<TraceFrame> trace;
+};
+
 struct Local
 {
     std::string key;
@@ -59,6 +72,7 @@ struct Frame
     std::vector<Scope> scopes;
     Cell returned;
     std::string label;
+    uint32_t offset = 0;
 };
 
 struct Parameter
@@ -111,10 +125,11 @@ public:
     std::vector<TestOutcome> runTests();
 
     Cell invoke(const FunctionInfo& function, Cell receiver, std::vector<Cell> arguments);
-    Cell evaluateIn(const SyntaxNodeView& expression, Module& module);
+    Cell evaluateIn(const SyntaxNodeView& expression, Module& module, const std::vector<Local>& bindings = {});
     Cell typeValue(const SyntaxNodeView& node, Module* module, const std::vector<Local>* bindings);
     Cell typeInfo(const Cell& type);
     void reset();
+    void limitSteps(uint64_t budget);
     [[noreturn]] void panic(const std::string& message) const;
     void write(bool error, std::string_view text) const;
     std::string show(const Cell& value);
@@ -265,9 +280,14 @@ private:
     std::map<std::string, const TypeDecl*> instances;
     std::unordered_map<const TypeDecl*, std::vector<Local>> typeArguments;
     std::unordered_map<std::string, std::vector<std::pair<const TypeDecl*, uint32_t>>> variants;
+    void tick(const SyntaxNodeView& node, bool statement);
+    Cell comptimeValue(const SyntaxNodeView& node, bool constant);
+
     Module* currentModule = nullptr;
     uint32_t currentOffset = 0;
     size_t depth = 0;
+    uint64_t stepBudget = 0;
+    uint64_t steps = 0;
 };
 
 }

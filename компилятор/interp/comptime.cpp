@@ -1,5 +1,6 @@
 #include "interp/comptime.hpp"
 
+#include "interp/interpreter.hpp"
 #include "interp/machine.hpp"
 
 #include <charconv>
@@ -83,26 +84,35 @@ public:
             }
             cells.push_back(std::move(cell));
         }
+        machine.limitSteps(COMPTIME_STEP_BUDGET);
         try
         {
-            return typeOf(machine.invoke(function, nullptr, std::move(cells)));
+            TypePtr type = typeOf(machine.invoke(function, nullptr, std::move(cells)));
+            machine.limitSteps(0);
+            return type;
+        }
+        catch (const Exhausted& failure)
+        {
+            remember(failure);
         }
         catch (const Panic&)
         {
             machine.reset();
-            return unknownType();
         }
+        machine.limitSteps(0);
+        return unknownType();
     }
 
-    std::optional<bool> evaluateCondition(const SyntaxNodeView& condition, Module& module) override
+    void evaluateValue(const SyntaxNodeView& expression, Module& module) override
     {
+        machine.limitSteps(COMPTIME_STEP_BUDGET);
         try
         {
-            const Cell value = dereference(machine.evaluateIn(condition, module));
-            if (value->kind == ValueKind::Bool)
-            {
-                return value->truth;
-            }
+            machine.evaluateIn(expression, module);
+        }
+        catch (const Exhausted& failure)
+        {
+            remember(failure);
         }
         catch (const Panic&)
         {
@@ -112,10 +122,67 @@ public:
         {
             machine.reset();
         }
-        return std::nullopt;
+        machine.limitSteps(0);
+    }
+
+    std::optional<ComptimeExhaustion> takeExhaustion() override
+    {
+        std::optional<ComptimeExhaustion> taken = std::move(exhaustion);
+        exhaustion.reset();
+        return taken;
+    }
+
+    std::optional<bool> evaluateCondition(const SyntaxNodeView& condition, Module& module,
+        const std::vector<std::pair<std::string, TypePtr>>& bindings) override
+    {
+        std::vector<Local> locals;
+        for (const auto& [key, type] : bindings)
+        {
+            Cell cell = typeCell(type);
+            if (!cell)
+            {
+                return std::nullopt;
+            }
+            locals.push_back(Local{key, std::move(cell)});
+        }
+        machine.limitSteps(COMPTIME_STEP_BUDGET);
+        std::optional<bool> decided;
+        try
+        {
+            const Cell value = dereference(machine.evaluateIn(condition, module, locals));
+            if (value->kind == ValueKind::Bool)
+            {
+                decided = value->truth;
+            }
+        }
+        catch (const Exhausted& failure)
+        {
+            remember(failure);
+        }
+        catch (const Panic&)
+        {
+            machine.reset();
+        }
+        catch (const Escape&)
+        {
+            machine.reset();
+        }
+        machine.limitSteps(0);
+        return decided;
     }
 
 private:
+    void remember(const Exhausted& failure)
+    {
+        ComptimeExhaustion converted{failure.budget, {}};
+        for (const TraceFrame& frame : failure.trace)
+        {
+            converted.trace.push_back(ComptimeFrame{frame.function, frame.module, frame.offset});
+        }
+        exhaustion = std::move(converted);
+        machine.reset();
+    }
+
     TypePtr typeOf(const Cell& cell) const
     {
         const Value& value = *dereference(cell);
@@ -155,6 +222,7 @@ private:
     }
 
     Machine machine;
+    std::optional<ComptimeExhaustion> exhaustion;
 };
 
 }

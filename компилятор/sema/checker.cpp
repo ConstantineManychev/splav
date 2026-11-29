@@ -59,16 +59,26 @@ struct Denoted
     const FunctionInfo* function = nullptr;
 };
 
+constexpr int INSTANTIATION_LIMIT = 64;
+
+struct Instantiations
+{
+    std::set<std::string> started;
+    int depth = 0;
+};
+
 class Checker
 {
 public:
-    Checker(Program& owner, SourceModule& checked, Language chosen)
-        : program(owner), module(checked), language(chosen), declarations(owner, checked)
+    Checker(Program& owner, SourceModule& checked, Language chosen, Instantiations* sharedInstances = nullptr)
+        : program(owner), module(checked), language(chosen), declarations(owner, checked),
+          instantiations(sharedInstances != nullptr ? sharedInstances : &ownInstantiations)
     {
     }
 
     void attach(const EvaluatorFactory& evaluators)
     {
+        factory = evaluators;
         if (evaluators)
         {
             evaluator = evaluators(program, module, declarations);
@@ -313,8 +323,8 @@ private:
         return result;
     }
 
-    TypePtr evaluateTypeCall(
-        const FunctionInfo& function, const std::vector<SyntaxNodeView>& argumentNodes, const TypeContext& context)
+    TypePtr evaluateTypeCall(const FunctionInfo& function, const std::vector<SyntaxNodeView>& argumentNodes,
+        const TypeContext& context, const SyntaxNodeView& at)
     {
         if (!evaluator)
         {
@@ -330,7 +340,45 @@ private:
             }
             arguments.push_back(std::move(type));
         }
-        return evaluator->evaluateType(function, arguments);
+        TypePtr type = evaluator->evaluateType(function, arguments);
+        reportExhaustion(at);
+        return type;
+    }
+
+    void reportExhaustion(const SyntaxNodeView& at)
+    {
+        if (!evaluator)
+        {
+            return;
+        }
+        const std::optional<ComptimeExhaustion> exhaustion = evaluator->takeExhaustion();
+        if (!exhaustion || !at)
+        {
+            return;
+        }
+        std::vector<ReportNote> notes;
+        size_t elsewhere = 0;
+        for (const ComptimeFrame& frame : exhaustion->trace)
+        {
+            if (frame.module != &module)
+            {
+                ++elsewhere;
+                continue;
+            }
+            const uint32_t end = static_cast<uint32_t>(module.source.find('\n', frame.offset));
+            const uint32_t length =
+                (end == static_cast<uint32_t>(std::string::npos) ? static_cast<uint32_t>(module.source.size()) : end)
+                - frame.offset;
+            notes.push_back(
+                ReportNote{frame.offset, length, say("шаг в `", "a step in `") + frame.function + say("`", "`")});
+        }
+        reportNode(319, at,
+            say("вычисление `компил` превысило бюджет в ", "the `компил` evaluation exceeded the budget of ")
+                + std::to_string(exhaustion->budget) + say(" шагов", " steps")
+                + (elsewhere == 0 ? std::string()
+                                  : say("; кадров в других модулях: ", "; frames in other modules: ")
+                            + std::to_string(elsewhere)),
+            std::move(notes));
     }
 
     const TypeDecl* memberType(SourceModule* context, const SyntaxNodeView& node)
@@ -380,7 +428,7 @@ private:
             {
                 const SyntaxNodeView arguments = node.node(ArgList);
                 return evaluateTypeCall(
-                    *entry->function, arguments ? arguments.nodes() : std::vector<SyntaxNodeView>(), context);
+                    *entry->function, arguments ? arguments.nodes() : std::vector<SyntaxNodeView>(), context, node);
             }
         }
         else if (callee.kind() == FieldExpr)
@@ -438,10 +486,11 @@ private:
         }
     }
 
-    void checkFunctionBounds(const FunctionInfo& function,
+    bool checkFunctionBounds(const FunctionInfo& function,
         const std::vector<std::pair<std::string, SyntaxNodeView>>& parameters, const TypeContext& context,
         const std::map<std::string, SyntaxNodeView>& sources)
     {
+        bool satisfied = true;
         for (const auto& [key, parameter] : parameters)
         {
             const auto source = sources.find(key);
@@ -468,12 +517,14 @@ private:
                 continue;
             }
             const std::optional<SyntaxToken> name = parameter.token(Identifier);
+            satisfied = false;
             reportNode(312, source->second,
                 say("тип `", "type `") + show(given) + say("` не реализует типаж `", "` does not implement trait `")
                     + bound->decl->display + say("`, которого требует параметр `", "` required by parameter `")
                     + (name ? normalizedName(name->text) : std::string()) + say("` функции `", "` of function `")
                     + function.display + "`");
         }
+        return satisfied;
     }
 
     bool boundedBy(const TypePtr& parameter, const TypeDecl* trait) const
@@ -553,6 +604,12 @@ private:
             scopes.assign(1, {});
             const TypePtr value = infer(parts[1], declared);
             expectCompatible(value, declared, parts[1], parts[0]);
+        }
+        if (!parts.empty() && evaluator && parts.back().kind() != Literal
+            && resolveType(parts.back(), context)->kind == TypeKind::Unknown)
+        {
+            evaluator->evaluateValue(parts.back(), module);
+            reportExhaustion(parts.back());
         }
     }
 
@@ -806,7 +863,7 @@ private:
                 {
                     if (const std::optional<SyntaxToken> parameterName = parameter.token(Identifier))
                     {
-                        const TypePtr type = parameterType(normalizedName(parameterName->text));
+                        const TypePtr type = boundOrParameter(*parameterName);
                         context.substitution[nameKey(parameterName->text)] = type;
                         arguments.push_back(type);
                         recordBound(parameter, type, context);
@@ -853,6 +910,263 @@ private:
         functions.pop_back();
     }
 
+    TypePtr boundOrParameter(const SyntaxToken& name) const
+    {
+        if (instanceBindings != nullptr)
+        {
+            if (const auto bound = instanceBindings->find(nameKey(name.text)); bound != instanceBindings->end())
+            {
+                return bound->second;
+            }
+        }
+        return parameterType(normalizedName(name.text));
+    }
+
+    bool typeParameter(const SyntaxNodeView& parameter, SourceModule* owner)
+    {
+        const std::vector<SyntaxNodeView> parts = parameter.nodes();
+        if (parts.empty())
+        {
+            return false;
+        }
+        const std::optional<SyntaxToken> boundName = parts.front().token(Identifier);
+        if (boundName && nameKey(boundName->text) == "тип")
+        {
+            return true;
+        }
+        const TypePtr bound = resolveType(parts.front(), TypeContext{owner, {}, nullptr, {}});
+        return bound->kind == TypeKind::Named && bound->decl->kind == DeclKind::Trait;
+    }
+
+    void maybeInstantiate(const FunctionInfo& function, const TypeContext& context,
+        const std::vector<std::pair<std::string, SyntaxNodeView>>& comptimeParameters, const SyntaxNodeView& call)
+    {
+        if (function.builtin || !function.item.node(Block) || function.module == nullptr
+            || function.module->kind != ModuleKind::Source)
+        {
+            return;
+        }
+        std::map<std::string, TypePtr> bindings;
+        std::vector<std::pair<std::string, TypePtr>> ordered;
+        const auto bind = [&](const std::string& key) -> bool
+        {
+            const auto found = context.substitution.find(key);
+            if (found == context.substitution.end() || !isKnown(found->second))
+            {
+                return false;
+            }
+            bindings[key] = found->second;
+            ordered.emplace_back(key, found->second);
+            return true;
+        };
+        for (const std::string& key : function.ownerParameters)
+        {
+            if (!bind(key))
+            {
+                return;
+            }
+        }
+        for (const auto& [key, parameter] : comptimeParameters)
+        {
+            if (typeParameter(parameter, function.module) && !bind(key))
+            {
+                return;
+            }
+        }
+        if (!bindings.empty())
+        {
+            instantiate(function, bindings, ordered, call);
+        }
+    }
+
+    Checker* checkerFor(SourceModule* owner)
+    {
+        if (owner == &module)
+        {
+            return this;
+        }
+        auto [found, inserted] = nested.try_emplace(owner, nullptr);
+        if (inserted)
+        {
+            found->second =
+                std::make_unique<Checker>(program, static_cast<SourceModule&>(*owner), language, instantiations);
+            found->second->attach(factory);
+        }
+        return found->second.get();
+    }
+
+    void instantiate(const FunctionInfo& function, const std::map<std::string, TypePtr>& bindings,
+        const std::vector<std::pair<std::string, TypePtr>>& ordered, const SyntaxNodeView& call)
+    {
+        std::string key = function.module->name + ":" + std::to_string(function.item.offset());
+        std::string shown;
+        for (const auto& [name, type] : ordered)
+        {
+            key += "|" + name + "=" + typeText(type, nullptr, nullptr);
+            shown += (shown.empty() ? "`" : ", `") + displayName(name, function) + " = " + show(type) + "`";
+        }
+        if (!instantiations->started.insert(key).second)
+        {
+            return;
+        }
+        if (instantiations->depth >= INSTANTIATION_LIMIT)
+        {
+            reportNode(325, call,
+                say("подстановка `компил`-параметров глубже ", "`компил` substitution is nested deeper than ")
+                    + std::to_string(INSTANTIATION_LIMIT) + say(" уровней: `", " levels: `") + function.display
+                    + say("` подставляет сам себя с растущими типами", "` instantiates itself with growing types"));
+            return;
+        }
+        Checker* target = checkerFor(function.module);
+        ++instantiations->depth;
+        const std::set<std::pair<uint16_t, uint32_t>> base = target->baseReports(function);
+        const std::vector<Report> found = target->captureCheck(function, &bindings);
+        --instantiations->depth;
+        for (const Report& inner : found)
+        {
+            if (base.contains({inner.code, inner.offset}))
+            {
+                continue;
+            }
+            emitInstanceReport(inner, *target, function, shown, call);
+        }
+    }
+
+    static std::string displayName(const std::string& key, const FunctionInfo& function)
+    {
+        std::string result = key;
+        if (const SyntaxNodeView list = function.signature.node(ParamList))
+        {
+            for (const SyntaxNodeView& parameter : list.nodes())
+            {
+                const std::optional<SyntaxToken> name = parameter.token(Identifier);
+                if (name && nameKey(name->text) == key)
+                {
+                    result = normalizedName(name->text);
+                }
+            }
+        }
+        if (const SyntaxNodeView list = function.signature.node(ComptimeParamList))
+        {
+            for (const SyntaxNodeView& parameter : list.nodes())
+            {
+                const std::optional<SyntaxToken> name = parameter.token(Identifier);
+                if (name && nameKey(name->text) == key)
+                {
+                    result = normalizedName(name->text);
+                }
+            }
+        }
+        return result;
+    }
+
+    void emitInstanceReport(const Report& inner, const Checker& origin, const FunctionInfo& function,
+        const std::string& shown, const SyntaxNodeView& call)
+    {
+        const uint32_t end = call.offset() + static_cast<uint32_t>(text(call).size());
+        if (!reported.insert({inner.code, call.offset()}).second)
+        {
+            return;
+        }
+        std::string message = inner.code == 325 ? inner.message
+                                                : say("при подстановке ", "with ") + shown + say(" в `", " in `")
+                + function.display + "`: " + inner.message;
+        std::vector<ReportNote> notes;
+        if (&origin == this)
+        {
+            notes.push_back(ReportNote{
+                inner.offset, inner.length, say("здесь в теле `", "here in the body of `") + function.display + "`"});
+            for (const ReportNote& note : inner.notes)
+            {
+                const bool repeated = std::any_of(notes.begin(), notes.end(),
+                    [&](const ReportNote& seen) { return seen.offset == note.offset && seen.text == note.text; });
+                if (!repeated)
+                {
+                    notes.push_back(note);
+                }
+            }
+        }
+        else
+        {
+            const auto [line, column] = origin.position(inner.offset);
+            message += say(" (модуль `", " (module `") + origin.module.name + "`, " + std::to_string(line) + ":"
+                + std::to_string(column) + ")";
+        }
+        reports.push_back(Report{inner.code, call.offset(), end - call.offset(), std::move(message), std::move(notes)});
+    }
+
+    std::pair<uint32_t, uint32_t> position(uint32_t offset) const
+    {
+        uint32_t line = 1;
+        uint32_t lineStart = 0;
+        for (uint32_t index = 0; index < offset && index < module.source.size(); ++index)
+        {
+            if (module.source[index] == '\n')
+            {
+                ++line;
+                lineStart = index + 1;
+            }
+        }
+        uint32_t column = 1;
+        for (uint32_t index = lineStart; index < offset && index < module.source.size(); ++index)
+        {
+            const auto byte = static_cast<unsigned char>(module.source[index]);
+            column += (byte & 0xC0) != 0x80 ? 1 : 0;
+        }
+        return {line, column};
+    }
+
+    std::set<std::pair<uint16_t, uint32_t>> baseReports(const FunctionInfo& function)
+    {
+        if (const auto cached = bases.find(&function); cached != bases.end())
+        {
+            return cached->second;
+        }
+        std::set<std::pair<uint16_t, uint32_t>> keys;
+        bases[&function] = keys;
+        for (const Report& found : captureCheck(function, nullptr))
+        {
+            keys.insert({found.code, found.offset});
+        }
+        bases[&function] = keys;
+        return keys;
+    }
+
+    std::vector<Report> captureCheck(const FunctionInfo& function, const std::map<std::string, TypePtr>* bindings)
+    {
+        std::vector<Report> savedReports;
+        std::swap(savedReports, reports);
+        std::set<std::pair<uint16_t, uint32_t>> savedReported;
+        std::swap(savedReported, reported);
+        std::vector<std::map<std::string, LocalInfo>> savedScopes;
+        std::swap(savedScopes, scopes);
+        std::deque<FunctionScope> savedFunctions;
+        std::swap(savedFunctions, functions);
+        std::map<std::string, TypePtr> savedRefinements;
+        std::swap(savedRefinements, refinements);
+        std::set<std::string> savedBounds;
+        std::swap(savedBounds, reportedBounds);
+        const TypeContext savedContext = typeContext;
+        const int savedOpen = openComptime;
+        const bool savedRegion = regionContext;
+        const std::map<std::string, TypePtr>* savedBindings = instanceBindings;
+        openComptime = 0;
+        instanceBindings = bindings;
+        checkFunction(function.item, function.signature.hasToken(Dot) ? nullptr : function.owner);
+        std::vector<Report> captured = std::move(reports);
+        instanceBindings = savedBindings;
+        regionContext = savedRegion;
+        openComptime = savedOpen;
+        typeContext = savedContext;
+        std::swap(savedBounds, reportedBounds);
+        std::swap(savedRefinements, refinements);
+        std::swap(savedFunctions, functions);
+        std::swap(savedScopes, scopes);
+        std::swap(savedReported, reported);
+        reports = std::move(savedReports);
+        return captured;
+    }
+
     void declareParameters(const SyntaxNodeView& list, TypeContext& context, const TypePtr& selfType)
     {
         for (const SyntaxNodeView& parameter : list.nodes())
@@ -872,7 +1186,7 @@ private:
             }
             if (parameter.hasToken(KwComptime))
             {
-                const TypePtr type = parameterType(normalizedName(name->text));
+                const TypePtr type = boundOrParameter(*name);
                 context.substitution[nameKey(name->text)] = type;
                 scopes.back()[nameKey(name->text)] = LocalInfo{makeMeta(type)};
                 recordBound(parameter, type, context);
@@ -1445,6 +1759,24 @@ private:
             std::move(notes));
     }
 
+    bool referencesRuntimeLocals(const SyntaxNodeView& node) const
+    {
+        if (node.kind() == NameExpr)
+        {
+            const std::optional<SyntaxToken> name = node.token(Identifier);
+            const LocalInfo* found = name ? local(nameKey(name->text)) : nullptr;
+            return node.hasToken(KwSelf) || (found != nullptr && !(found->type && found->type->kind == TypeKind::Meta));
+        }
+        for (const SyntaxNodeView& child : node.nodes())
+        {
+            if (referencesRuntimeLocals(child))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool referencesLocals(const SyntaxNodeView& node) const
     {
         if (node.kind() == NameExpr)
@@ -1465,11 +1797,22 @@ private:
     std::optional<bool> comptimeDecision(const SyntaxNodeView& statement)
     {
         const SyntaxNodeView condition = statement.child(0);
-        if (!statement.hasToken(KwComptime) || !evaluator || !condition || referencesLocals(condition))
+        if (!statement.hasToken(KwComptime) || !evaluator || !condition)
         {
             return std::nullopt;
         }
-        return evaluator->evaluateCondition(condition, module);
+        std::vector<std::pair<std::string, TypePtr>> bound;
+        if (referencesLocals(condition))
+        {
+            if (instanceBindings == nullptr || referencesRuntimeLocals(condition))
+            {
+                return std::nullopt;
+            }
+            bound.assign(instanceBindings->begin(), instanceBindings->end());
+        }
+        const std::optional<bool> decided = evaluator->evaluateCondition(condition, module, bound);
+        reportExhaustion(condition);
+        return decided;
     }
 
     void checkIf(const SyntaxNodeView& statement)
@@ -2944,7 +3287,10 @@ private:
         {
             reportArity(call, function.display, wanted, values.size(), variadic);
         }
-        checkFunctionBounds(function, comptimeParameters, context, sources);
+        if (checkFunctionBounds(function, comptimeParameters, context, sources))
+        {
+            maybeInstantiate(function, context, comptimeParameters, call);
+        }
         if (function.requiresRegion && !regionContext && !functions.empty())
         {
             const FunctionScope& enclosing = functions.back();
@@ -3234,6 +3580,11 @@ private:
         if (node.hasToken(KwTry))
         {
             return inferTry(node, operand);
+        }
+        if (node.hasToken(KwComptime) && evaluator && openComptime == 0 && !referencesLocals(operand))
+        {
+            evaluator->evaluateValue(operand, module);
+            reportExhaustion(operand);
         }
         if (node.hasToken(Minus))
         {
@@ -3873,6 +4224,12 @@ private:
     std::map<std::string, TypePtr> refinements;
     int openComptime = 0;
     uint64_t placeholderCount = 0;
+    EvaluatorFactory factory;
+    Instantiations ownInstantiations;
+    Instantiations* instantiations = nullptr;
+    const std::map<std::string, TypePtr>* instanceBindings = nullptr;
+    std::map<SourceModule*, std::unique_ptr<Checker>> nested;
+    std::map<const FunctionInfo*, std::set<std::pair<uint16_t, uint32_t>>> bases;
     std::set<std::pair<uint16_t, uint32_t>> reported;
     std::map<uint32_t, TypePtr> constantTypes;
     std::deque<FunctionInfo> traitFunctionStore;

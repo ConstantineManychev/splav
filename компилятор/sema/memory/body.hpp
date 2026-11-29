@@ -217,10 +217,20 @@ struct Finding
 
 class Analysis;
 
+constexpr int INSTANCE_LIMIT = 64;
+
+struct InstanceState
+{
+    std::set<std::string> started;
+    std::map<const FunctionDecl*, std::set<std::pair<uint16_t, uint32_t>>> bases;
+    int depth = 0;
+};
+
 struct Findings
 {
     std::vector<Finding> items;
     std::vector<Analysis*> nested;
+    std::shared_ptr<InstanceState> instances;
 };
 
 struct BranchRequirement
@@ -247,7 +257,8 @@ struct Unsupported
 class Analysis
 {
 public:
-    Analysis(Program& program, FunctionDecl& function, Findings& findings, Analysis* parent = nullptr);
+    Analysis(Program& program, FunctionDecl& function, Findings& findings, Analysis* parent = nullptr,
+        const TypeMap* instance = nullptr);
 
     void run();
 
@@ -412,6 +423,10 @@ private:
     Value packArgument(const Node* argument);
     Value passReceiver(const Parameter& parameter, PlacePtr place, const Node* node);
     void unify(const TypePtr& pattern, const TypePtr& type, TypeMap& types);
+    bool typeParameterOf(const FunctionDecl& callee, const Parameter& parameter) const;
+    std::vector<Finding> checkInstance(FunctionDecl& callee, const TypeMap& types);
+    void instantiate(FunctionDecl& callee, const TypeMap& types, const Node* call);
+    InstanceState& instanceState();
     Value allocate(const std::vector<const Node*>& arguments, const Node* node);
     Value make(TypePtr type, const Node* node, size_t start) const;
 
@@ -431,6 +446,7 @@ private:
     std::vector<Point*> functionExits;
     std::vector<TypePtr> closureResults;
     TypeMap typeArguments;
+    TypeMap instanceTypes;
     TypePtr declaredResult;
 };
 
