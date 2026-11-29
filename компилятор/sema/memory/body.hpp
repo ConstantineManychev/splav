@@ -429,8 +429,11 @@ private:
     void checkChannelType(const TypePtr& type, const Node* node, FunctionDecl& callee);
     Value packArgument(const Node* argument);
     Value passReceiver(const Parameter& parameter, PlacePtr place, const Node* node);
+    static std::set<std::string> boundNames(const TypeMap& types);
+    void freshenBound(TypeMap& types, const std::set<std::string>& earlier, const Node* node);
     void unify(const TypePtr& pattern, const TypePtr& type, TypeMap& types);
     bool typeParameterOf(const FunctionDecl& callee, const Parameter& parameter) const;
+    std::vector<std::string> substitutionParameters(const FunctionDecl& callee) const;
     std::pair<std::vector<Finding>, std::vector<Contract>> checkInstance(FunctionDecl& callee, const TypeMap& types);
     void instantiate(FunctionDecl& callee, const TypeMap& types, const Node* call, const RegionMap& theta);
     void applyInstanceContract(FunctionDecl& callee, const InstanceRecord& record,

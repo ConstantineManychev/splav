@@ -1756,7 +1756,9 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
             const TypePtr receiverType = stripReferences(receiverPlace->type);
             const TypePtr pattern =
                 selfParameter->type->kind == TypeKind::Reference ? selfParameter->type->target : selfParameter->type;
+            const std::set<std::string> earlier = boundNames(types);
             unify(pattern, receiverType, types);
+            freshenBound(types, earlier, receiverPlace->node != nullptr ? receiverPlace->node : node);
         }
     }
     struct Passed
@@ -1768,6 +1770,7 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
     std::vector<Passed> values;
     std::vector<std::vector<Region*>> groups;
     std::optional<Value> receiverValue;
+    const std::vector<std::string> open = substitutionParameters(callee);
     const Node* receiverNode = node->function != nullptr && node->function->kind == Kind::Member
         ? node->function->object
         : (receiverPlace ? receiverPlace->node : nullptr);
@@ -1796,11 +1799,18 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
             break;
         }
         const Node* argument = arguments[number];
-        const TypePtr wanted = substitute(parameter->type, theta, &types);
+        TypeMap expected = types;
+        for (const std::string& name : open)
+        {
+            expected.try_emplace(nameKey(name), unknownType("т"));
+        }
+        const TypePtr wanted = substitute(parameter->type, theta, &expected);
         const size_t before = borrows.size();
         const Value value = evaluate(argument, wanted, "значение");
         groups.push_back(since(borrows, before));
+        const std::set<std::string> earlier = boundNames(types);
         unify(parameter->type, value.type, types);
+        freshenBound(types, earlier, argument);
         values.push_back(Passed{parameter, value, argument});
     }
     if (hasReceiver && receiverPlace && selfParameter->form != "сам")
@@ -1973,6 +1983,20 @@ bool definite(const TypePtr& type)
 
 }
 
+std::vector<std::string> Analysis::substitutionParameters(const FunctionDecl& callee) const
+{
+    std::vector<std::string> names;
+    for (const Parameter& parameter : callee.parameters)
+    {
+        if (parameter.comptime && typeParameterOf(callee, parameter))
+        {
+            names.push_back(parameter.name);
+        }
+    }
+    names.insert(names.end(), callee.ownerParameters.begin(), callee.ownerParameters.end());
+    return names;
+}
+
 bool Analysis::typeParameterOf(const FunctionDecl& callee, const Parameter& parameter) const
 {
     const Node* bound = parameter.node != nullptr ? parameter.node->type : nullptr;
@@ -2061,15 +2085,7 @@ void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Nod
     {
         return;
     }
-    std::vector<std::string> names;
-    for (const Parameter& parameter : callee.parameters)
-    {
-        if (parameter.comptime && typeParameterOf(callee, parameter))
-        {
-            names.push_back(parameter.name);
-        }
-    }
-    names.insert(names.end(), callee.ownerParameters.begin(), callee.ownerParameters.end());
+    const std::vector<std::string> names = substitutionParameters(callee);
     if (names.empty())
     {
         return;
@@ -2269,6 +2285,27 @@ Value Analysis::passReceiver(const Parameter& parameter, PlacePtr target, const 
         return value;
     }
     return borrow(target, needsMutable, object);
+}
+
+std::set<std::string> Analysis::boundNames(const TypeMap& types)
+{
+    std::set<std::string> names;
+    for (const auto& [name, type] : types)
+    {
+        names.insert(name);
+    }
+    return names;
+}
+
+void Analysis::freshenBound(TypeMap& types, const std::set<std::string>& earlier, const Node* node)
+{
+    for (auto& [name, type] : types)
+    {
+        if (!earlier.contains(name))
+        {
+            type = fresh(type, siteOf(node), "т");
+        }
+    }
 }
 
 void Analysis::unify(const TypePtr& pattern, const TypePtr& type, TypeMap& types)

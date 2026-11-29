@@ -2148,6 +2148,10 @@ PlacePtr Analysis::dereference(PlacePtr base, const Node* node, bool explicitly)
         base = makePlace(base->root, path, target, tracked, type->region, type->mutableAccess, node, chain,
             base->readOnly, base->viaShared || !type->mutableAccess);
         type = target;
+        if (explicitly)
+        {
+            break;
+        }
     }
     return base;
 }

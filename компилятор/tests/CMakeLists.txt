@@ -18,6 +18,11 @@ add_test(NAME сплав-версия COMMAND splav версия)
 set_tests_properties(сплав-версия PROPERTIES PASS_REGULAR_EXPRESSION "^сплав ${SPLAV_VERSION_PATTERN}")
 add_test(NAME сплав-version COMMAND splav version)
 set_tests_properties(сплав-version PROPERTIES PASS_REGULAR_EXPRESSION "^сплав ${SPLAV_VERSION_PATTERN}")
+add_test(NAME сплав-бюджет-ноль
+    COMMAND splav проверить --бюджет-компил=0 корпус/злые-типы/37-бюджетКомпил.верно.спл
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+)
+set_tests_properties(сплав-бюджет-ноль PROPERTIES PASS_REGULAR_EXPRESSION "больше нуля, получено «0»")
 
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)

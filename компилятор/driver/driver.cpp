@@ -108,6 +108,8 @@ Options parseOptions(Arguments arguments)
             const auto [end, failure] = std::from_chars(value.data(), value.data() + value.size(), budget);
             if (failure != std::errc() || end != value.data() + value.size() || budget == 0)
             {
+                writeStandardError("сплав: `--бюджет-компил` ждёт целое число шагов больше нуля, получено «"
+                    + std::string(value) + "»\n");
                 options.valid = false;
             }
             else
@@ -162,6 +164,17 @@ std::optional<std::filesystem::path> libraryFor(const Options& options, const st
     return library;
 }
 
+bool libraryFound(const Options& options, const std::filesystem::path& file)
+{
+    if (libraryFor(options, file))
+    {
+        return true;
+    }
+    writeStandardError("сплав: для «" + utf8FromPath(file)
+        + "» не найдена библиотека ядра: укажите `--библиотека=путь` или запустите из каталога с `библиотека/`\n");
+    return false;
+}
+
 Program programFor(const Options& options, const std::filesystem::path& file)
 {
     return Program(findPackageRoot(file), libraryFor(options, file));
@@ -189,8 +202,14 @@ bool blocksLaterStages(const std::vector<Report>& reports)
         reports.begin(), reports.end(), [](const Report& report) { return report.code != UNUSED_BINDING; });
 }
 
-std::vector<Report> checkedReports(Program& program, Module& module, Language language,
-    const std::optional<std::optional<std::filesystem::path>>& memorySnapshots)
+enum class MemoryCheck
+{
+    Skipped,
+    Performed,
+};
+
+std::vector<Report> checkedReports(Program& program, Module& module, Language language, MemoryCheck memory,
+    const std::optional<std::filesystem::path>& snapshots = std::nullopt)
 {
     std::vector<Report> reports = resolveNames(program, module, language, makeComptimeEvaluator);
     if (blocksLaterStages(reports))
@@ -198,9 +217,9 @@ std::vector<Report> checkedReports(Program& program, Module& module, Language la
         return reports;
     }
     std::vector<Report> later = checkTypes(program, module, language, makeComptimeEvaluator);
-    if (later.empty() && memorySnapshots)
+    if (later.empty() && memory == MemoryCheck::Performed)
     {
-        later = memory::checkMemory(program, module, *memorySnapshots, language, makeComptimeEvaluator);
+        later = memory::checkMemory(program, module, snapshots, language, makeComptimeEvaluator);
     }
     reports.insert(reports.end(), later.begin(), later.end());
     std::stable_sort(reports.begin(), reports.end(),
@@ -217,7 +236,8 @@ bool reportNames(const Options& options, const std::string& path)
     {
         return true;
     }
-    std::vector<Report> reports = checkedReports(program, *module, options.language, snapshotsFor(options, file));
+    std::vector<Report> reports =
+        checkedReports(program, *module, options.language, MemoryCheck::Performed, snapshotsFor(options, file));
     for (const Report& report : reports)
     {
         writeStandardError(path + ":" + renderReport(report, module->source, options.language) + "\n");
@@ -307,6 +327,10 @@ int checkFiles(Arguments arguments)
             return 2;
         }
         const ParseMode mode = modeFor(options, path);
+        if (mode == ParseMode::Module && path != STANDARD_INPUT && !libraryFound(options, pathFromUtf8(path)))
+        {
+            return 2;
+        }
         const Parse parsed = parse(*source, mode);
         const bool syntaxClean = reportDiagnostics(parsed, *source, path, options.language);
         const bool namesClean =
@@ -393,7 +417,7 @@ bool readyToRun(Program& program, const Options& options, Module& module, const 
     {
         return false;
     }
-    const std::vector<Report> reports = checkedReports(program, module, options.language, std::nullopt);
+    const std::vector<Report> reports = checkedReports(program, module, options.language, MemoryCheck::Skipped);
     for (const Report& report : reports)
     {
         writeStandardError(path + ":" + renderReport(report, module.source, options.language) + "\n");
@@ -428,6 +452,10 @@ int runFile(Arguments arguments)
     }
     const std::string& path = arguments[split];
     const std::filesystem::path file = entryFile(path);
+    if (!libraryFound(options, file))
+    {
+        return 2;
+    }
     Program program = programFor(options, file);
     Module* module = program.loadEntry(file);
     if (module == nullptr)
@@ -486,6 +514,10 @@ int testFilesCommand(Arguments arguments)
     {
         for (const std::filesystem::path& file : testFiles(path))
         {
+            if (!libraryFound(options, file))
+            {
+                return 2;
+            }
             Program program = programFor(options, file);
             Module* module = program.loadEntry(file);
             if (module == nullptr)

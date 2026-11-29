@@ -241,7 +241,7 @@ uint64_t comptimeStepBudget()
 
 void setComptimeStepBudget(uint64_t budget)
 {
-    chosenBudget = budget == 0 ? DEFAULT_COMPTIME_STEP_BUDGET : budget;
+    chosenBudget = budget;
 }
 
 std::unique_ptr<ComptimeEvaluator> makeComptimeEvaluator(Program& program, Module& module, Declarations& declarations)
