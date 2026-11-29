@@ -219,9 +219,16 @@ class Analysis;
 
 constexpr int INSTANCE_LIMIT = 64;
 
+struct InstanceRecord
+{
+    std::vector<Region*> fresh;
+    std::vector<Contract> contract;
+};
+
 struct InstanceState
 {
     std::set<std::string> started;
+    std::map<std::string, InstanceRecord> records;
     std::map<const FunctionDecl*, std::set<std::pair<uint16_t, uint32_t>>> bases;
     int depth = 0;
 };
@@ -424,8 +431,10 @@ private:
     Value passReceiver(const Parameter& parameter, PlacePtr place, const Node* node);
     void unify(const TypePtr& pattern, const TypePtr& type, TypeMap& types);
     bool typeParameterOf(const FunctionDecl& callee, const Parameter& parameter) const;
-    std::vector<Finding> checkInstance(FunctionDecl& callee, const TypeMap& types);
-    void instantiate(FunctionDecl& callee, const TypeMap& types, const Node* call);
+    std::pair<std::vector<Finding>, std::vector<Contract>> checkInstance(FunctionDecl& callee, const TypeMap& types);
+    void instantiate(FunctionDecl& callee, const TypeMap& types, const Node* call, const RegionMap& theta);
+    void applyInstanceContract(FunctionDecl& callee, const InstanceRecord& record,
+        const std::vector<Region*>& callRegions, const RegionMap& theta, const Node* call);
     InstanceState& instanceState();
     Value allocate(const std::vector<const Node*>& arguments, const Node* node);
     Value make(TypePtr type, const Node* node, size_t start) const;

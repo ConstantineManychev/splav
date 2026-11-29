@@ -249,11 +249,12 @@ public:
     Ordered<FunctionDecl*>* methodsOf(const TypePtr& type);
     Unit* unitNamed(const std::string& name);
     Node& synthesize();
+    FunctionDecl& cloneFunction(const FunctionDecl& original);
     std::string say(std::string_view russian, std::string_view english) const;
     bool english() const;
 
     Language language = Language::Russian;
-    std::function<std::optional<bool>(Unit&, const SyntaxNodeView&)> decide;
+    std::function<std::optional<bool>(Unit&, const SyntaxNodeView&, const TypeMap&)> decide;
 
     RegionPool regions;
     std::vector<Unit*> order;

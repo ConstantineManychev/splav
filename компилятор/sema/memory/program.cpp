@@ -145,6 +145,31 @@ Unit* Program::unitNamed(const std::string& name)
     return found == nullptr ? nullptr : *found;
 }
 
+FunctionDecl& Program::cloneFunction(const FunctionDecl& original)
+{
+    FunctionDecl& copy = functionStore.emplace_back();
+    copy.name = original.name;
+    copy.unit = original.unit;
+    copy.node = original.node;
+    copy.signature = original.signature;
+    copy.owner = original.owner;
+    copy.builtinOwner = original.builtinOwner;
+    copy.ownerParameters = original.ownerParameters;
+    copy.parameters = original.parameters;
+    copy.comptime = original.comptime;
+    copy.requiresRegion = original.requiresRegion;
+    copy.result = original.result;
+    copy.body = original.body;
+    copy.attributes = original.attributes;
+    copy.builtin = original.builtin;
+    copy.signatureRegions = original.signatureRegions;
+    copy.context = original.context;
+    copy.contract = original.contract;
+    copy.headerReady = true;
+    copy.closure = original.closure;
+    return copy;
+}
+
 Node& Program::synthesize()
 {
     return syntheticNodes.emplace_back();

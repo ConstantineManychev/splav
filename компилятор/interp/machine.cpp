@@ -1,4 +1,5 @@
 #include "interp/machine.hpp"
+#include "interp/interpreter.hpp"
 
 #include "sema/naming.hpp"
 #include "support/platform.hpp"
@@ -344,7 +345,7 @@ Cell Machine::comptimeValue(const SyntaxNodeView& node, bool constant)
     {
         return constant ? consume(eval(node)) : eval(node);
     }
-    limitSteps(COMPTIME_STEP_BUDGET);
+    limitSteps(comptimeStepBudget());
     try
     {
         Cell value = constant ? consume(eval(node)) : eval(node);
@@ -358,8 +359,8 @@ Cell Machine::comptimeValue(const SyntaxNodeView& node, bool constant)
         {
             trace += (trace.empty() ? "" : " ← ") + frame.function;
         }
-        panic("вычисление `компил` превысило бюджет в " + std::to_string(exhausted.budget) + " шагов"
-            + (trace.empty() ? std::string() : ": " + trace));
+        panic("вычисление `компил` превысило бюджет в " + std::to_string(exhausted.budget)
+            + " шагов (бюджет поднимает флаг `--бюджет-компил`)" + (trace.empty() ? std::string() : ": " + trace));
     }
     catch (...)
     {

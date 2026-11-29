@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -55,6 +56,7 @@ Options parseOptions(Arguments arguments)
     constexpr std::string_view MODE = "--режим=";
     constexpr std::string_view LANGUAGE = "--язык=";
     constexpr std::string_view LIBRARY = "--библиотека=";
+    constexpr std::string_view BUDGET = "--бюджет-компил=";
     Options options;
     for (const std::string& argument : arguments)
     {
@@ -98,6 +100,20 @@ Options parseOptions(Arguments arguments)
         else if (view.starts_with(LIBRARY))
         {
             options.library = std::string(view.substr(LIBRARY.size()));
+        }
+        else if (view.starts_with(BUDGET))
+        {
+            const std::string_view value = view.substr(BUDGET.size());
+            uint64_t budget = 0;
+            const auto [end, failure] = std::from_chars(value.data(), value.data() + value.size(), budget);
+            if (failure != std::errc() || end != value.data() + value.size() || budget == 0)
+            {
+                options.valid = false;
+            }
+            else
+            {
+                setComptimeStepBudget(budget);
+            }
         }
         else if (view == "--проверить" || view == "--check")
         {
@@ -278,7 +294,7 @@ int checkFiles(Arguments arguments)
     if (!options.valid || options.paths.empty())
     {
         writeStandardError("использование: сплав проверить [--режим=модуль|фрагмент|манифест] [--язык=ru|en] "
-                           "[--библиотека=путь] <файлы…>\n");
+                           "[--библиотека=путь] [--бюджет-компил=N] <файлы…>\n");
         return 2;
     }
     bool clean = true;
@@ -406,7 +422,7 @@ int runFile(Arguments arguments)
     const Options options = parseOptions(arguments.subspan(0, split));
     if (!options.valid || split >= arguments.size())
     {
-        writeStandardError("использование: сплав запустить [--библиотека=путь] [--язык=ru|en] "
+        writeStandardError("использование: сплав запустить [--библиотека=путь] [--язык=ru|en] [--бюджет-компил=N] "
                            "<файл или каталог пакета> [аргументы программы…]\n");
         return 2;
     }
@@ -459,7 +475,8 @@ int testFilesCommand(Arguments arguments)
     const Options options = parseOptions(arguments);
     if (!options.valid || options.paths.empty())
     {
-        writeStandardError("использование: сплав тест [--библиотека=путь] [--язык=ru|en] <файлы или каталоги…>\n");
+        writeStandardError(
+            "использование: сплав тест [--библиотека=путь] [--язык=ru|en] [--бюджет-компил=N] <файлы или каталоги…>\n");
         return 2;
     }
     size_t total = 0;

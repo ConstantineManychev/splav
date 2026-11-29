@@ -1936,7 +1936,7 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
     }
     Value made = make(result, node, at->number);
     made.tracked = tracked && !regionsOf(result).empty();
-    instantiate(callee, types, node);
+    instantiate(callee, types, node, theta);
     return made;
 }
 
@@ -1997,15 +1997,17 @@ InstanceState& Analysis::instanceState()
     return *findings.instances;
 }
 
-std::vector<Finding> Analysis::checkInstance(FunctionDecl& callee, const TypeMap& types)
+std::pair<std::vector<Finding>, std::vector<Contract>> Analysis::checkInstance(
+    FunctionDecl& callee, const TypeMap& types)
 {
     Findings captured;
     captured.instances = findings.instances;
+    std::vector<Contract> contract;
     try
     {
         Analysis analysis(program, callee, captured, nullptr, &types);
         analysis.run();
-        Solver(analysis, captured).run();
+        contract = Solver(analysis, captured).run();
         for (Analysis* nested : captured.nested)
         {
             Solver(*nested, captured).run();
@@ -2017,10 +2019,43 @@ std::vector<Finding> Analysis::checkInstance(FunctionDecl& callee, const TypeMap
     catch (const Unsupported&)
     {
     }
-    return captured.items;
+    return {std::move(captured.items), std::move(contract)};
 }
 
-void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Node* call)
+void Analysis::applyInstanceContract(FunctionDecl& callee, const InstanceRecord& record,
+    const std::vector<Region*>& callRegions, const RegionMap& theta, const Node* call)
+{
+    RegionMap correspondence;
+    for (size_t index = 0; index < record.fresh.size() && index < callRegions.size(); ++index)
+    {
+        correspondence[record.fresh[index]] = callRegions[index];
+    }
+    const auto mapped = [&](Region* region) -> Region*
+    {
+        if (const auto found = correspondence.find(region); found != correspondence.end())
+        {
+            return found->second;
+        }
+        const auto found = theta.find(region);
+        return found == theta.end() ? region : found->second;
+    };
+    for (const Contract& contract : record.contract)
+    {
+        if (!correspondence.contains(contract.large) && !correspondence.contains(contract.small))
+        {
+            continue;
+        }
+        ConstraintData data;
+        data.present = true;
+        data.function = &callee;
+        data.reason = contract.reason;
+        data.pair = {contract.large, contract.small};
+        data.hasPair = true;
+        constrain(mapped(contract.large), mapped(contract.small), siteOf(call), "контракт", data);
+    }
+}
+
+void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Node* call, const RegionMap& theta)
 {
     if (callee.body == nullptr || callee.builtin)
     {
@@ -2043,11 +2078,22 @@ void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Nod
     for (const std::string& name : names)
     {
         const auto found = types.find(nameKey(name));
-        if (found == types.end() || !definite(found->second) || !regionsOf(found->second).empty())
+        if (found == types.end() || !definite(found->second))
         {
             return;
         }
         binding[nameKey(name)] = found->second;
+    }
+    std::vector<Region*> callRegions;
+    for (const std::string& name : names)
+    {
+        for (Region* region : regionsOf(binding[nameKey(name)]))
+        {
+            if (std::find(callRegions.begin(), callRegions.end(), region) == callRegions.end())
+            {
+                callRegions.push_back(region);
+            }
+        }
     }
     InstanceState& state = instanceState();
     std::string key = callee.unit->name + ":" + std::to_string(callee.node->first);
@@ -2057,6 +2103,10 @@ void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Nod
     }
     if (state.started.contains(key))
     {
+        if (const auto record = state.records.find(key); record != state.records.end())
+        {
+            applyInstanceContract(callee, record->second, callRegions, theta, call);
+        }
         return;
     }
     if (state.depth >= INSTANCE_LIMIT)
@@ -2072,7 +2122,7 @@ void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Nod
     {
         state.bases[&callee] = {};
         ++state.depth;
-        const std::vector<Finding> base = checkInstance(callee, TypeMap{});
+        const std::vector<Finding> base = checkInstance(callee, TypeMap{}).first;
         --state.depth;
         std::set<std::pair<uint16_t, uint32_t>> keys;
         for (const Finding& finding : base)
@@ -2082,9 +2132,32 @@ void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Nod
         state.bases[&callee] = keys;
     }
     const std::set<std::pair<uint16_t, uint32_t>> base = state.bases[&callee];
+    RegionMap fresh;
+    std::vector<Region*> freshOrder;
+    for (Region* region : callRegions)
+    {
+        Region* created =
+            program.regions.make(RegionKind::Signature, region->name.empty() ? "т" : region->name, siteOf(callee.node));
+        created->role = "внешний";
+        created->parameter = names.front();
+        fresh[region] = created;
+        freshOrder.push_back(created);
+    }
+    FunctionDecl* instance = &callee;
+    if (!fresh.empty())
+    {
+        instance = &program.cloneFunction(callee);
+        instance->signatureRegions.insert(instance->signatureRegions.end(), freshOrder.begin(), freshOrder.end());
+    }
+    TypeMap freshBinding;
+    for (const auto& [name, type] : binding)
+    {
+        freshBinding[name] = substitute(type, fresh, nullptr);
+    }
     ++state.depth;
-    const std::vector<Finding> found = checkInstance(callee, binding);
+    auto [found, contract] = checkInstance(*instance, freshBinding);
     --state.depth;
+    state.records[key] = InstanceRecord{freshOrder, std::move(contract)};
     std::string shown;
     for (const std::string& name : names)
     {
@@ -2133,6 +2206,7 @@ void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Nod
         }
         error(siteOf(call), inner.code, std::move(message), std::move(notes));
     }
+    applyInstanceContract(callee, state.records[key], callRegions, theta, call);
 }
 
 void Analysis::checkChannelType(const TypePtr& type, const Node* node, FunctionDecl& callee)

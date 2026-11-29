@@ -84,7 +84,7 @@ public:
             }
             cells.push_back(std::move(cell));
         }
-        machine.limitSteps(COMPTIME_STEP_BUDGET);
+        machine.limitSteps(comptimeStepBudget());
         try
         {
             TypePtr type = typeOf(machine.invoke(function, nullptr, std::move(cells)));
@@ -105,7 +105,7 @@ public:
 
     void evaluateValue(const SyntaxNodeView& expression, Module& module) override
     {
-        machine.limitSteps(COMPTIME_STEP_BUDGET);
+        machine.limitSteps(comptimeStepBudget());
         try
         {
             machine.evaluateIn(expression, module);
@@ -145,7 +145,7 @@ public:
             }
             locals.push_back(Local{key, std::move(cell)});
         }
-        machine.limitSteps(COMPTIME_STEP_BUDGET);
+        machine.limitSteps(comptimeStepBudget());
         std::optional<bool> decided;
         try
         {
@@ -225,6 +225,23 @@ private:
     std::optional<ComptimeExhaustion> exhaustion;
 };
 
+}
+
+namespace
+{
+
+uint64_t chosenBudget = DEFAULT_COMPTIME_STEP_BUDGET;
+
+}
+
+uint64_t comptimeStepBudget()
+{
+    return chosenBudget;
+}
+
+void setComptimeStepBudget(uint64_t budget)
+{
+    chosenBudget = budget == 0 ? DEFAULT_COMPTIME_STEP_BUDGET : budget;
 }
 
 std::unique_ptr<ComptimeEvaluator> makeComptimeEvaluator(Program& program, Module& module, Declarations& declarations)

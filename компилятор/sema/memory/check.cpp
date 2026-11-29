@@ -2,7 +2,9 @@
 
 #include "sema/declarations.hpp"
 #include "sema/memory/solver.hpp"
+#include "sema/naming.hpp"
 #include "sema/program.hpp"
+#include "sema/types.hpp"
 
 #include <map>
 #include <memory>
@@ -26,6 +28,49 @@ std::set<std::pair<const Region*, const Region*>> keysOf(const std::vector<Contr
     return keys;
 }
 
+splav::TypePtr semanticType(const TypePtr& type, Declarations& declarations)
+{
+    if (!type)
+    {
+        return nullptr;
+    }
+    switch (type->kind)
+    {
+    case TypeKind::Simple:
+    {
+        splav::TypePtr simple = splav::builtinType(type->name);
+        return simple->kind == splav::TypeKind::Unknown ? nullptr : simple;
+    }
+    case TypeKind::Slice:
+        return type->string ? splav::builtinType("стр") : nullptr;
+    case TypeKind::Composite:
+    {
+        if (type->decl == nullptr || type->decl->unit == nullptr || type->decl->unit->sema == nullptr)
+        {
+            return nullptr;
+        }
+        const Entry* entry = declarations.lookup(type->decl->unit->sema, nameKey(type->decl->name));
+        if (entry == nullptr || entry->kind != EntryKind::Type)
+        {
+            return nullptr;
+        }
+        std::vector<splav::TypePtr> arguments;
+        for (const TypePtr& item : type->items)
+        {
+            splav::TypePtr converted = semanticType(item, declarations);
+            if (!converted)
+            {
+                return nullptr;
+            }
+            arguments.push_back(std::move(converted));
+        }
+        return splav::namedType(entry->type, std::move(arguments));
+    }
+    default:
+        return nullptr;
+    }
+}
+
 }
 
 std::vector<Report> checkMemory(splav::Program& sema, splav::Module& module,
@@ -43,7 +88,8 @@ std::vector<Report> checkMemory(splav::Program& sema, splav::Module& module,
         std::map<Unit*, Deciding> deciding;
         if (evaluators)
         {
-            program.decide = [&](Unit& unit, const SyntaxNodeView& condition) -> std::optional<bool>
+            program.decide = [&](Unit& unit, const SyntaxNodeView& condition,
+                                 const TypeMap& types) -> std::optional<bool>
             {
                 if (unit.sema == nullptr)
                 {
@@ -55,7 +101,21 @@ std::vector<Report> checkMemory(splav::Program& sema, splav::Module& module,
                     entry.declarations = std::make_unique<Declarations>(sema, *unit.sema);
                     entry.evaluator = evaluators(sema, *unit.sema, *entry.declarations);
                 }
-                return entry.evaluator ? entry.evaluator->evaluateCondition(condition, *unit.sema) : std::nullopt;
+                if (!entry.evaluator)
+                {
+                    return std::nullopt;
+                }
+                std::vector<std::pair<std::string, splav::TypePtr>> bindings;
+                for (const auto& [name, type] : types)
+                {
+                    splav::TypePtr converted = semanticType(type, *entry.declarations);
+                    if (!converted)
+                    {
+                        return std::nullopt;
+                    }
+                    bindings.emplace_back(name, std::move(converted));
+                }
+                return entry.evaluator->evaluateCondition(condition, *unit.sema, bindings);
             };
         }
         Unit* entry = program.loadModule(module);

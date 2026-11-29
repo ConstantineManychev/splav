@@ -12,7 +12,10 @@ namespace splav
 {
 
 constexpr int PANIC_EXIT_CODE = 101;
-constexpr uint64_t COMPTIME_STEP_BUDGET = 1'000'000;
+constexpr uint64_t DEFAULT_COMPTIME_STEP_BUDGET = 1'000'000;
+
+uint64_t comptimeStepBudget();
+void setComptimeStepBudget(uint64_t budget);
 constexpr int FAILURE_EXIT_CODE = 1;
 
 struct RunOptions

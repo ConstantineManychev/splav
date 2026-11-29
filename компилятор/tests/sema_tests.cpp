@@ -1,4 +1,5 @@
 #include "interp/comptime.hpp"
+#include "interp/interpreter.hpp"
 #include "sema/checker.hpp"
 #include "sema/memory/check.hpp"
 #include "sema/names.hpp"
@@ -26,7 +27,7 @@ constexpr std::string_view FIXED_TWIN_SUFFIX = ".верно.спл";
 constexpr std::string_view DIAGNOSTICS_EXTENSION = ".диаг";
 constexpr size_t EXPECTED_NAME_EXAMPLES = 11;
 constexpr size_t EXPECTED_TYPE_EXAMPLES = 40;
-constexpr size_t EXPECTED_MEMORY_EXAMPLES = 50;
+constexpr size_t EXPECTED_MEMORY_EXAMPLES = 53;
 constexpr uint16_t UNUSED_BINDING = 202;
 constexpr std::string_view CORPUS_PACKAGES[] = {"json", "эхо", "частицы", "ecs", "сжать"};
 
@@ -563,4 +564,16 @@ SPLAV_TEST(checksCompositeTypes, "типы: составные типы, лит�
                     "39:19 ошибка С0303 «длина»: ожидался тип `функ(ц32) -> бул`, а получен `функ(стр) -> бул`\n"
                     "44:19 ошибка С0303 «Отрезок{ х: т.х }»: ожидался тип `Точка`, а получен `Отрезок`"),
         "отчёты");
+}
+
+SPLAV_TEST(raisesComptimeBudget, "типы: бюджет `компил` — значение по умолчанию, которое меняет флаг")
+{
+    const std::filesystem::path twin = context.root() / pathFromUtf8("корпус/злые-типы/37-бюджетКомпил.верно.спл");
+    setComptimeStepBudget(50);
+    const std::string lowered = resolved(context.root(), twin);
+    setComptimeStepBudget(DEFAULT_COMPTIME_STEP_BUDGET);
+    const std::string usual = resolved(context.root(), twin);
+    context.expectEqual(lowered.rfind("16:15 ошибка С0319", 0) == 0, true, "бюджет 50 шагов исчерпан");
+    context.expectEqual(lowered.find("бюджет в 50 шагов") != std::string::npos, true, "сообщение называет бюджет");
+    context.expectEqual(usual, std::string(), "бюджет по умолчанию хватает");
 }

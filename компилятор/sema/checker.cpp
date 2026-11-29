@@ -374,7 +374,8 @@ private:
         }
         reportNode(319, at,
             say("вычисление `компил` превысило бюджет в ", "the `компил` evaluation exceeded the budget of ")
-                + std::to_string(exhaustion->budget) + say(" шагов", " steps")
+                + std::to_string(exhaustion->budget)
+                + say(" шагов; бюджет поднимает флаг `--бюджет-компил`", " steps; the `--бюджет-компил` flag raises it")
                 + (elsewhere == 0 ? std::string()
                                   : say("; кадров в других модулях: ", "; frames in other modules: ")
                             + std::to_string(elsewhere)),

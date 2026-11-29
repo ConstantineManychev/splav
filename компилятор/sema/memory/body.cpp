@@ -1181,7 +1181,7 @@ std::optional<bool> Analysis::comptimeDecision(const Node* node) const
     {
         return std::nullopt;
     }
-    return program.decide(*unit, node->syntax);
+    return program.decide(*unit, node->syntax, instanceTypes);
 }
 
 void Analysis::ifStatement(const Node* node)
