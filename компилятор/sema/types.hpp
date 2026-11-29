@@ -47,6 +47,8 @@ struct Type
     TypeKind kind = TypeKind::Unknown;
     std::string builtin;
     bool mutableAccess = false;
+    bool variadic = false;
+    uint64_t placeholder = 0;
     const TypeDecl* decl = nullptr;
     std::vector<TypePtr> arguments;
     TypePtr inner;

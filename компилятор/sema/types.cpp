@@ -138,7 +138,8 @@ bool isNumeric(const TypePtr& type)
 bool sameType(const TypePtr& left, const TypePtr& right)
 {
     if (!left || !right || left->kind != right->kind || left->builtin != right->builtin || left->decl != right->decl
-        || left->mutableAccess != right->mutableAccess || left->arguments.size() != right->arguments.size())
+        || left->mutableAccess != right->mutableAccess || left->variadic != right->variadic
+        || left->placeholder != right->placeholder || left->arguments.size() != right->arguments.size())
     {
         return false;
     }
@@ -208,7 +209,8 @@ std::string typeText(const TypePtr& type, const Module* context, const Module* p
     case TypeKind::Vector:
         return "Вектор(" + typeText(type->inner, context, prelude) + ", " + type->builtin + ")";
     case TypeKind::Function:
-        return "функ(" + listText(type->arguments, context, prelude) + ") -> "
+        return "функ(" + listText(type->arguments, context, prelude)
+            + (type->variadic ? (type->arguments.empty() ? "..." : ", ...") : "") + ") -> "
             + typeText(type->inner, context, prelude);
     case TypeKind::Named:
     {
