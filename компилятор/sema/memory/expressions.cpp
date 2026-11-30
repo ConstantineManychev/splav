@@ -166,6 +166,7 @@ Value Analysis::evaluateInner(const Node* node, const TypePtr& expected, const s
     case Kind::Tuple:
     {
         std::vector<Value> values;
+        const size_t hung = pending.size();
         for (size_t index = 0; index < node->items.size(); ++index)
         {
             TypePtr wanted;
@@ -178,7 +179,9 @@ Value Analysis::evaluateInner(const Node* node, const TypePtr& expected, const s
                 break;
             }
             values.push_back(evaluate(node->items[index], wanted));
+            hang(values.back(), node->items[index], say("кортежа", "tuple"));
         }
+        pending.resize(hung);
         Point* at = point(PointKind::Use, siteOf(node));
         std::vector<TypePtr> types;
         bool tracked = false;
@@ -513,11 +516,13 @@ Value Analysis::variantValue(
         const TypePtr created = fresh(type, siteOf(node), "вариант");
         const VariantFields fields = variantOf(created, name).value_or(VariantFields{});
         std::vector<Value> values;
+        const size_t hung = pending.size();
         for (size_t index = 0; index < arguments.size(); ++index)
         {
             const TypePtr wanted = index < fields.size() ? fields[index].second : nullptr;
             const Value value = evaluate(arguments[index], wanted);
             values.push_back(value);
+            hang(value, arguments[index], say("варианта `", "variant `") + name + "`");
             if (wanted)
             {
                 ConstraintData data;
@@ -525,6 +530,7 @@ Value Analysis::variantValue(
                 subtype(value.type, wanted, siteOf(arguments[index]), "поле", data);
             }
         }
+        pending.resize(hung);
         Point* at = point(PointKind::Use, siteOf(node));
         bool tracked = false;
         for (const Value& value : values)
@@ -871,6 +877,7 @@ Value Analysis::attempt(const Node* node, const TypePtr&)
     }
     Point* branching = point(PointKind::Check, siteOf(node));
     hold(value, branching->number);
+    abandonPending(node, "попытка");
     PointData data;
     data.form = "попытка";
     data.anchor = "попытка";
@@ -978,6 +985,7 @@ Value Analysis::compoundLiteral(const Node* node, const TypePtr&)
         }
         std::vector<Value> values;
         Region* arenaRegion = nullptr;
+        const size_t hung = pending.size();
         for (const Labeled& element : node->labeled)
         {
             std::optional<std::string> fieldName = element.label;
@@ -988,6 +996,7 @@ Value Analysis::compoundLiteral(const Node* node, const TypePtr&)
             const TypePtr fieldType = fieldName ? fieldOf(created, *fieldName) : nullptr;
             const Value value = evaluate(element.value, fieldType);
             values.push_back(value);
+            hang(value, element.value, say("литерала `", "literal `") + created->decl->name + "`");
             if (packing != nullptr && fieldName && created->decl->regionField
                 && nameKey(*fieldName) == nameKey(*created->decl->regionField)
                 && value.type->kind == TypeKind::RegValue)
@@ -1007,6 +1016,7 @@ Value Analysis::compoundLiteral(const Node* node, const TypePtr&)
                 subtype(value.type, fieldType, siteOf(element.value), "поле", data);
             }
         }
+        pending.resize(hung);
         Point* at = point(PointKind::Use, siteOf(node));
         bool tracked = false;
         for (const Value& value : values)
@@ -1032,10 +1042,13 @@ Value Analysis::compoundLiteral(const Node* node, const TypePtr&)
     }
     const TypePtr element = type && type->kind == TypeKind::Array ? type->target : nullptr;
     std::vector<Value> values;
+    const size_t hung = pending.size();
     for (const Labeled& entry : node->labeled)
     {
         values.push_back(evaluate(entry.value, element));
+        hang(values.back(), entry.value, say("литерала массива", "array literal"));
     }
+    pending.resize(hung);
     Point* at = point(PointKind::Use, siteOf(node));
     for (const Value& value : values)
     {
@@ -1431,10 +1444,13 @@ Value Analysis::call(const Node* node, const TypePtr& expected, const std::strin
     {
         const Value value = evaluate(callee, nullptr, "чтение");
         std::vector<Value> values;
+        const size_t hung = pending.size();
         for (const Node* argument : node->items)
         {
             values.push_back(evaluate(argument));
+            hang(values.back(), argument, say("вызова `", "call `") + text(callee) + "`");
         }
+        pending.resize(hung);
         Point* at = point(PointKind::Call, siteOf(node));
         hold(value, at->number);
         for (const Value& argument : values)
@@ -1476,10 +1492,13 @@ Value Analysis::call(const Node* node, const TypePtr& expected, const std::strin
     if (type->kind == TypeKind::Function)
     {
         std::vector<Value> values;
+        const size_t hung = pending.size();
         for (const Node* argument : node->items)
         {
             values.push_back(evaluate(argument));
+            hang(values.back(), argument, say("вызова `", "call `") + text(callee) + "`");
         }
+        pending.resize(hung);
         Point* at = point(PointKind::Call, siteOf(node));
         for (const Value& argument : values)
         {
@@ -1771,6 +1790,8 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
     std::vector<std::vector<Region*>> groups;
     std::optional<Value> receiverValue;
     const std::vector<std::string> open = substitutionParameters(callee);
+    const size_t hung = pending.size();
+    const std::string consumer = say("вызова `", "call `") + callee.name + "`";
     const Node* receiverNode = node->function != nullptr && node->function->kind == Kind::Member
         ? node->function->object
         : (receiverPlace ? receiverPlace->node : nullptr);
@@ -1779,6 +1800,7 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
         const size_t before = borrows.size();
         receiverValue = read(receiverPlace, receiverNode, "значение");
         groups.push_back(since(borrows, before));
+        hang(*receiverValue, receiverNode, consumer);
     }
     for (size_t number = 0; number < parameters.size(); ++number)
     {
@@ -1812,7 +1834,9 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
         unify(parameter->type, value.type, types);
         freshenBound(types, earlier, argument);
         values.push_back(Passed{parameter, value, argument});
+        hang(value, argument, consumer);
     }
+    pending.resize(hung);
     if (hasReceiver && receiverPlace && selfParameter->form != "сам")
     {
         const size_t before = borrows.size();

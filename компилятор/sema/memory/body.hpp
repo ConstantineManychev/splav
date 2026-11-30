@@ -340,6 +340,8 @@ private:
     void checkWrite(const Place& place, const Node* node, const std::string& action = {});
     void destructure(const Node* target, const std::optional<Value>& value, const Node* node);
     void returnStatement(const Node* node);
+    void hang(const Value& value, const Node* operand, const std::string& consumer);
+    void abandonPending(const Node* exit, const std::string& kind, std::ptrdiff_t bound = -1);
     void jump(const Node* node);
     void ifStatement(const Node* node);
     bool bound(const std::string& name) const;
@@ -456,6 +458,14 @@ private:
     std::vector<Region*> contexts;
     std::vector<std::pair<std::pair<Binding*, std::vector<Step>>, TypePtr>> placeCapsuleCache;
     std::vector<Point*> functionExits;
+    struct Pending
+    {
+        const Node* operand;
+        std::string consumer;
+        std::ptrdiff_t depth;
+    };
+    std::vector<Pending> pending;
+    std::set<const Node*> abandoned;
     std::vector<TypePtr> closureResults;
     TypeMap typeArguments;
     TypeMap instanceTypes;

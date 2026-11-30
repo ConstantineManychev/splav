@@ -1058,8 +1058,39 @@ void Analysis::destructure(const Node* target, const std::optional<Value>& value
     }
 }
 
+void Analysis::hang(const Value& value, const Node* operand, const std::string& consumer)
+{
+    if (linear(value.type))
+    {
+        pending.push_back(Pending{operand, consumer, static_cast<std::ptrdiff_t>(scopes.size())});
+    }
+}
+
+void Analysis::abandonPending(const Node* exit, const std::string& kind, std::ptrdiff_t bound)
+{
+    const bool loop = kind == "прервать" || kind == "продолжить";
+    for (const Pending& entry : pending)
+    {
+        if (entry.depth <= bound || !abandoned.insert(entry.operand).second)
+        {
+            continue;
+        }
+        error(siteOf(exit), 411,
+            say("линейное значение `", "linear value `") + text(entry.operand)
+                + say("` уже вычислено для ", "` is already evaluated for ") + entry.consumer
+                + say(", но не будет потреблено, если `", " but is not consumed if `") + kind
+                + (loop ? say("` выйдет из цикла досрочно", "` leaves the loop early")
+                        : say("` выйдет из функции досрочно", "` leaves the function early")),
+            {Note{siteOf(entry.operand),
+                say("вычислено здесь; вынесите выражение с `", "evaluated here; move the expression with `") + kind
+                    + say("` в инструкцию перед ним", "` into a statement before it"),
+                nullptr}});
+    }
+}
+
 void Analysis::returnStatement(const Node* node)
 {
+    abandonPending(node, "возврат");
     if (node->value != nullptr)
     {
         const Value value = evaluate(node->value, declaredResult);
@@ -1108,6 +1139,7 @@ void Analysis::jump(const Node* node)
         current = nullptr;
         return;
     }
+    abandonPending(node, kind, std::distance(scopes.begin(), std::find(scopes.begin(), scopes.end(), target)));
     PointData data;
     data.form = kind;
     point(PointKind::Exit, siteOf(node), data);
