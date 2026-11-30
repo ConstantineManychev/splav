@@ -43,6 +43,13 @@ struct SuspensionStep
     bool primitive = false;
 };
 
+struct SuspensionVertex
+{
+    Unit* unit = nullptr;
+    std::string name;
+    bool forbidden = false;
+};
+
 class SuspensionGraph
 {
 public:
@@ -57,7 +64,7 @@ private:
         const SuspensionEntry& entry, Unit* unit, const std::map<const Node*, Path>& known) const;
 
     std::vector<const Node*> order;
-    std::map<const Node*, const FunctionDecl*> functions;
+    std::map<const Node*, SuspensionVertex> vertices;
     std::map<const Node*, std::vector<SuspensionEntry>> entries;
     std::set<std::tuple<const Node*, int, const void*, const Node*>> seen;
 };

@@ -31,9 +31,10 @@ std::string nameIn(const FunctionDecl& function, const Unit* unit)
 void SuspensionGraph::record(const FunctionDecl& function, SuspensionEntry entry)
 {
     const Node* key = function.node;
-    if (!functions.contains(key))
+    if (!vertices.contains(key))
     {
-        functions[key] = &function;
+        vertices[key] =
+            SuspensionVertex{function.unit, function.fullName(), function.attributes.contains(std::string(FORBIDDEN))};
         order.push_back(key);
     }
     const void* target = entry.kind == SuspensionEntry::Kind::Call ? static_cast<const void*>(entry.callee) : nullptr;
@@ -87,7 +88,7 @@ std::map<const Node*, SuspensionGraph::Path> SuspensionGraph::paths() const
             {
                 continue;
             }
-            Unit* unit = functions.at(key)->unit;
+            Unit* unit = vertices.at(key).unit;
             for (const SuspensionEntry& entry : found->second)
             {
                 if (std::optional<Path> path = pathOf(entry, unit, known))
@@ -141,8 +142,8 @@ void SuspensionGraph::check(const Program& program, Findings& findings) const
     };
     for (const Node* key : order)
     {
-        const FunctionDecl& function = *functions.at(key);
-        if (!function.attributes.contains(std::string(FORBIDDEN)))
+        const SuspensionVertex& function = vertices.at(key);
+        if (!function.forbidden)
         {
             continue;
         }
@@ -151,10 +152,10 @@ void SuspensionGraph::check(const Program& program, Findings& findings) const
         {
             const Path& path = found->second;
             findings.items.push_back(Finding{unit, siteOf(path.front().node), 421,
-                "`" + function.fullName()
+                "`" + function.name
                     + program.say("` объявлена `[БезПриостановки]`, но может приостановиться: ",
                         "` is declared `[БезПриостановки]` but may suspend: ")
-                    + describe("`" + function.fullName() + "`", path, unit),
+                    + describe("`" + function.name + "`", path, unit),
                 notesOf(path, unit, false), {}});
         }
         if (const auto own = entries.find(key); own != entries.end())
@@ -167,7 +168,7 @@ void SuspensionGraph::check(const Program& program, Findings& findings) const
                         ? program.say("`дин`", "`дин`")
                         : program.say("функциональное значение", "a function value");
                     findings.items.push_back(Finding{unit, siteOf(entry.node), 421,
-                        "`" + function.fullName()
+                        "`" + function.name
                             + program.say("` объявлена `[БезПриостановки]`, а вызов через ",
                                 "` is declared `[БезПриостановки]`, and a call through ")
                             + through
@@ -186,7 +187,7 @@ void SuspensionGraph::check(const Program& program, Findings& findings) const
         {
             continue;
         }
-        Unit* unit = functions.at(key)->unit;
+        Unit* unit = vertices.at(key).unit;
         for (const SuspensionEntry& entry : own->second)
         {
             if (entry.kind != SuspensionEntry::Kind::Call || !entry.callee->attributes.contains(std::string(FORBIDDEN)))
