@@ -9,6 +9,7 @@ add_library(splav_sema STATIC
     memory/expressions.cpp
     memory/program.cpp
     memory/solver.cpp
+    memory/suspension.cpp
     memory/types.cpp
     names.cpp
     naming.cpp

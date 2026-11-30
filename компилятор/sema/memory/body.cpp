@@ -751,6 +751,8 @@ void Analysis::statement(const Node* node)
         through(node);
         break;
     case Kind::TogetherBlock:
+        recordSuspension(SuspensionEntry{SuspensionEntry::Kind::Source, nullptr, node,
+            say("`вместе` ждёт свои ветви", "`вместе` waits for its branches"), std::nullopt, {}});
         block(node->body, "вместе");
         break;
     case Kind::UnsafeBlock:
@@ -1093,6 +1095,27 @@ void Analysis::ordinaryObject(const TypePtr& type, const Node* node)
             constrain(composite->regions[index], program.regions.objectRegion(), siteOf(node), "объект", data);
         }
     }
+}
+
+void Analysis::recordSuspension(SuspensionEntry entry)
+{
+    if (findings.suspension)
+    {
+        findings.suspension->record(function, std::move(entry));
+    }
+}
+
+void Analysis::recordValueCall(const Node* node, const Node* callee)
+{
+    std::optional<std::string> parameter;
+    if (callee->kind == Kind::Name)
+    {
+        if (const Binding* binding = findBinding(*callee->name); binding != nullptr && binding->parameter)
+        {
+            parameter = binding->name;
+        }
+    }
+    recordSuspension(SuspensionEntry{SuspensionEntry::Kind::Value, nullptr, node, {}, parameter, {}});
 }
 
 void Analysis::hang(const Value& value, const Node* operand, const std::string& consumer)

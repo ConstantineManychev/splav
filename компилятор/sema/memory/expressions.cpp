@@ -1155,6 +1155,8 @@ Value Analysis::match(const Node* node, const TypePtr& expected, const std::stri
 
 Value Analysis::together(const Node* node, const TypePtr&)
 {
+    recordSuspension(SuspensionEntry{SuspensionEntry::Kind::Source, nullptr, node,
+        say("`вместе` ждёт свои ветви", "`вместе` waits for its branches"), std::nullopt, {}});
     std::vector<Value> branches;
     std::vector<std::vector<Region*>> groups;
     for (const Node* argument : node->items)
@@ -1474,6 +1476,7 @@ Value Analysis::call(const Node* node, const TypePtr& expected, const std::strin
     if (callee->kind == Kind::Name && findBinding(*callee->name) != nullptr)
     {
         const Value value = evaluate(callee, nullptr, "чтение");
+        recordValueCall(node, callee);
         std::vector<Value> values;
         const size_t hung = pending.size();
         for (const Node* argument : node->items)
@@ -1522,6 +1525,7 @@ Value Analysis::call(const Node* node, const TypePtr& expected, const std::strin
     }
     if (type->kind == TypeKind::Function)
     {
+        recordValueCall(node, callee);
         std::vector<Value> values;
         const size_t hung = pending.size();
         for (const Node* argument : node->items)
@@ -1575,6 +1579,12 @@ Value Analysis::callMethod(PlacePtr target, const std::string& name, const std::
     }
     if (inner->kind == TypeKind::TypeParameter || (inner->kind == TypeKind::Unknown && inner->name == "дин"))
     {
+        if (inner->kind == TypeKind::Unknown)
+        {
+            SuspensionEntry entry{SuspensionEntry::Kind::Value, nullptr, node, {}, std::nullopt, {}};
+            entry.dynamic = true;
+            recordSuspension(std::move(entry));
+        }
         return traitMethod(target, arguments, node);
     }
     if (inner->simple("указатель") && name == "доНуля")
@@ -2019,6 +2029,15 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
     }
     Value made = make(result, node, at->number);
     made.tracked = tracked && !regionsOf(result).empty();
+    SuspensionEntry entry{SuspensionEntry::Kind::Call, &callee, node, {}, std::nullopt, {}};
+    for (const Passed& passed : values)
+    {
+        if (passed.parameter != nullptr && passed.argument->kind == Kind::Closure)
+        {
+            entry.closures.emplace_back(passed.parameter->name, passed.argument);
+        }
+    }
+    recordSuspension(std::move(entry));
     instantiate(callee, types, node, theta);
     return made;
 }
@@ -2099,6 +2118,7 @@ std::pair<std::vector<Finding>, std::vector<Contract>> Analysis::checkInstance(
 {
     Findings captured;
     captured.instances = findings.instances;
+    captured.suspension = findings.suspension;
     std::vector<Contract> contract;
     try
     {

@@ -27,7 +27,7 @@ constexpr std::string_view FIXED_TWIN_SUFFIX = ".верно.спл";
 constexpr std::string_view DIAGNOSTICS_EXTENSION = ".диаг";
 constexpr size_t EXPECTED_NAME_EXAMPLES = 11;
 constexpr size_t EXPECTED_TYPE_EXAMPLES = 40;
-constexpr size_t EXPECTED_MEMORY_EXAMPLES = 65;
+constexpr size_t EXPECTED_MEMORY_EXAMPLES = 68;
 constexpr uint16_t UNUSED_BINDING = 202;
 constexpr std::string_view CORPUS_PACKAGES[] = {"json", "эхо", "частицы", "ecs", "сжать"};
 

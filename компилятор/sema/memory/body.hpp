@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sema/memory/program.hpp"
+#include "sema/memory/suspension.hpp"
 
 #include <deque>
 #include <map>
@@ -239,6 +240,7 @@ struct Findings
     std::vector<Finding> items;
     std::vector<Analysis*> nested;
     std::shared_ptr<InstanceState> instances;
+    std::shared_ptr<SuspensionGraph> suspension;
 };
 
 struct BranchRequirement
@@ -342,6 +344,8 @@ private:
     void destructure(const Node* target, const std::optional<Value>& value, const Node* node);
     void returnStatement(const Node* node);
     void hang(const Value& value, const Node* operand, const std::string& consumer);
+    void recordSuspension(SuspensionEntry entry);
+    void recordValueCall(const Node* node, const Node* callee);
     void checkFrame(const TypePtr& type, const Node* node, const std::string& where);
     void ordinaryObject(const TypePtr& type, const Node* node);
     void abandonPending(const Node* exit, const std::string& kind, std::ptrdiff_t bound = -1);

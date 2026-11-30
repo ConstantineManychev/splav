@@ -136,6 +136,7 @@ std::vector<Report> checkMemory(splav::Program& sema, splav::Module& module,
         {
             findings = Findings{};
             findings.instances = std::make_shared<InstanceState>();
+            findings.suspension = std::make_shared<SuspensionGraph>();
             for (const DeclarationError& failure : program.declarationErrors)
             {
                 std::vector<Note> notes;
@@ -181,6 +182,7 @@ std::vector<Report> checkMemory(splav::Program& sema, splav::Module& module,
                 break;
             }
         }
+        findings.suspension->check(program, findings);
         return reportsFor(findings, entry);
     }
     catch (const ProgramError&)
