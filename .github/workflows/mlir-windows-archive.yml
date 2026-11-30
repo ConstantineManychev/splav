@@ -1,0 +1,128 @@
+name: mlir-windows-archive
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/mlir-windows-archive.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: mlir-windows-archive
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  archive:
+    name: MLIR для windows-msvc (Release, X86 и AArch64)
+    runs-on: windows-2025
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - name: Закреплённая версия
+        id: pin
+        shell: bash
+        run: |
+          version=$(sed -n 's/^set(SPLAV_LLVM_VERSION "\(.*\)")$/\1/p' cmake/llvm.cmake)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "name=mlir-$version-x86_64-pc-windows-msvc" >> "$GITHUB_OUTPUT"
+          echo "tag=mlir-$version-windows" >> "$GITHUB_OUTPUT"
+      - name: Выпуск уже опубликован
+        id: published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.pin.outputs.tag }}" > /dev/null 2>&1
+          then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v7
+        if: steps.published.outputs.found != 'true'
+        with:
+          python-version: "3.13"
+      - name: Ninja
+        if: steps.published.outputs.found != 'true'
+        run: python -m pip install ninja==1.13.0
+      - name: Исходники LLVM того же тега
+        if: steps.published.outputs.found != 'true'
+        shell: bash
+        run: git clone --depth 1 --branch "llvmorg-${{ steps.pin.outputs.version }}" https://github.com/llvm/llvm-project.git C:/llvm-src
+      - name: Окружение MSVC
+        if: steps.published.outputs.found != 'true'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $root = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          cmd /c "`"$root\VC\Auxiliary\Build\vcvars64.bat`" > nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+      - name: Настройка
+        if: steps.published.outputs.found != 'true'
+        run: >-
+          cmake -S C:/llvm-src/llvm -B C:/llvm-build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=cl
+          -DCMAKE_CXX_COMPILER=cl
+          -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          -DCMAKE_INSTALL_PREFIX=C:/mlir-install/${{ steps.pin.outputs.name }}
+          -DLLVM_ENABLE_PROJECTS=mlir
+          -DLLVM_TARGETS_TO_BUILD="X86;AArch64"
+          -DLLVM_ENABLE_ASSERTIONS=OFF
+          -DLLVM_ENABLE_RTTI=OFF
+          -DLLVM_ENABLE_EH=OFF
+          -DLLVM_BUILD_TOOLS=OFF
+          -DLLVM_INSTALL_UTILS=ON
+          -DLLVM_INCLUDE_TESTS=OFF
+          -DLLVM_INCLUDE_EXAMPLES=OFF
+          -DLLVM_INCLUDE_BENCHMARKS=OFF
+          -DLLVM_INCLUDE_DOCS=OFF
+          -DMLIR_INCLUDE_TESTS=OFF
+          -DMLIR_INCLUDE_INTEGRATION_TESTS=OFF
+          -DMLIR_ENABLE_BINDINGS_PYTHON=OFF
+          -DLLVM_ENABLE_ZLIB=OFF
+          -DLLVM_ENABLE_ZSTD=OFF
+          -DLLVM_ENABLE_LIBXML2=OFF
+          -DLLVM_ENABLE_DIA_SDK=OFF
+      - name: Сборка и установка
+        if: steps.published.outputs.found != 'true'
+        run: cmake --build C:/llvm-build --target install
+      - name: Состав установки
+        if: steps.published.outputs.found != 'true'
+        shell: bash
+        run: |
+          root="C:/mlir-install/${{ steps.pin.outputs.name }}"
+          test -f "$root/lib/cmake/mlir/MLIRConfig.cmake"
+          test -f "$root/lib/cmake/llvm/LLVMConfig.cmake"
+          test -f "$root/bin/mlir-tblgen.exe"
+          test -f "$root/bin/llvm-tblgen.exe"
+          grep -q "set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)" "$root/lib/cmake/llvm/LLVMConfig.cmake"
+          du -sh "$root"
+      - name: Архив и sha256
+        if: steps.published.outputs.found != 'true'
+        shell: bash
+        working-directory: C:/mlir-install
+        run: |
+          cmake -E tar cJf "${{ steps.pin.outputs.name }}.tar.xz" "${{ steps.pin.outputs.name }}"
+          cmake -E sha256sum "${{ steps.pin.outputs.name }}.tar.xz" | tee "${{ steps.pin.outputs.name }}.tar.xz.sha256"
+          ls -l
+      - name: Выпуск
+        if: steps.published.outputs.found != 'true'
+        shell: bash
+        working-directory: C:/mlir-install
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "${{ steps.pin.outputs.tag }}"
+          "${{ steps.pin.outputs.name }}.tar.xz"
+          "${{ steps.pin.outputs.name }}.tar.xz.sha256"
+          --repo "${{ github.repository }}"
+          --title "MLIR ${{ steps.pin.outputs.version }} для windows-msvc"
+          --notes "Release, LLVM_TARGETS_TO_BUILD=X86;AArch64, LLVM_ENABLE_PROJECTS=mlir, статический CRT (MultiThreaded), без RTTI, EH и ассертов, без отладочных символов. Собран из тега llvmorg-${{ steps.pin.outputs.version }}; sha256 закреплён в cmake/llvm.cmake (решения/0080)."
