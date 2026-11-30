@@ -7,6 +7,10 @@ set(SPLAV_LLVM_ARCHIVE_MACOS_ARM64 "LLVM-${SPLAV_LLVM_VERSION}-macOS-ARM64.tar.x
 set(SPLAV_LLVM_ARCHIVE_MACOS_ARM64_SHA256 "aba592b4a15e8f90c634c5367b51ec8418b8bcd2829865db331a17dc9418dcff")
 set(SPLAV_LLVM_ARCHIVE_WINDOWS_X64 "clang+llvm-${SPLAV_LLVM_VERSION}-x86_64-pc-windows-msvc.tar.xz")
 set(SPLAV_LLVM_ARCHIVE_WINDOWS_X64_SHA256 "62fdada7f6fa2b73856486dfbbdba3d2c1882991621615bcb55c60207611c6d4")
+set(SPLAV_MLIR_ARCHIVE_WINDOWS_X64 "mlir-${SPLAV_LLVM_VERSION}-x86_64-pc-windows-msvc.tar.xz")
+set(SPLAV_MLIR_ARCHIVE_WINDOWS_X64_URL
+    "https://github.com/ConstantineManychev/splav/releases/download/mlir-${SPLAV_LLVM_VERSION}-windows/${SPLAV_MLIR_ARCHIVE_WINDOWS_X64}")
+set(SPLAV_MLIR_ARCHIVE_WINDOWS_X64_SHA256 "b97a613ac2c65026edebebd58152b47d90a3eaccbefba4dc8432289b62f8aad4")
 
 set(SPLAV_FILECHECK_SOURCE_URL
     "https://raw.githubusercontent.com/llvm/llvm-project/${SPLAV_LLVM_TAG}/llvm/utils/FileCheck/FileCheck.cpp")
