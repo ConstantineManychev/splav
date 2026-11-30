@@ -21,6 +21,7 @@ using namespace splav;
 
 constexpr std::string_view NAME_EXAMPLES = "корпус/злые-имена";
 constexpr std::string_view TYPE_EXAMPLES = "корпус/злые-типы";
+constexpr std::string_view PACKAGE_EXAMPLES = "корпус/злые-пакеты/";
 constexpr std::string_view MEMORY_EXAMPLES = "корпус/злые";
 constexpr std::string_view C_HEADER_IMAGES = "модель/заголовки";
 constexpr std::string_view FIXED_TWIN_SUFFIX = ".верно.спл";
@@ -126,7 +127,9 @@ SPLAV_TEST(checksCorpus, "имена и типы: корпус, библиоте
     {
         const bool nameExample = (file.name.starts_with(NAME_EXAMPLES) || file.name.starts_with(TYPE_EXAMPLES))
             && !file.name.ends_with(FIXED_TWIN_SUFFIX);
-        if (file.mode != ParseMode::Module || nameExample || file.name.starts_with(C_HEADER_IMAGES))
+        const bool packageExample = file.name.starts_with(PACKAGE_EXAMPLES)
+            && file.name.find(".верно/", PACKAGE_EXAMPLES.size()) == std::string::npos;
+        if (file.mode != ParseMode::Module || nameExample || packageExample || file.name.starts_with(C_HEADER_IMAGES))
         {
             continue;
         }

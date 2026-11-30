@@ -4,12 +4,14 @@
 #include "sema/naming.hpp"
 
 #include "sema/syntax_view.hpp"
+#include "support/utf8_path.hpp"
 #include "syntax/lexer.hpp"
 #include "unicode/unicode.hpp"
 
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -240,6 +242,8 @@ public:
             visitItem(item);
         }
         checkConstCycles();
+        checkImportCycles(root);
+        checkModuleNames(root);
         std::stable_sort(reports.begin(), reports.end(),
             [](const Report& left, const Report& right) { return left.offset < right.offset; });
         return std::move(reports);
@@ -1386,6 +1390,123 @@ private:
                 continue;
             }
             pattern(argument, mutableBinding, binds);
+        }
+    }
+
+    std::vector<std::pair<SyntaxNodeView, SourceModule*>> importsOf(const SyntaxNodeView& root)
+    {
+        std::vector<std::pair<SyntaxNodeView, SourceModule*>> imports;
+        for (const SyntaxNodeView& item : root.nodes())
+        {
+            if (item.kind() != Import)
+            {
+                continue;
+            }
+            SourceModule* target = program.find(pathText(item));
+            if (target != nullptr && !target->library && target->root)
+            {
+                imports.emplace_back(item, target);
+            }
+        }
+        return imports;
+    }
+
+    bool returnsHere(SourceModule* from, std::set<const SourceModule*>& visited, std::vector<std::string>& path)
+    {
+        if (!visited.insert(from).second)
+        {
+            return false;
+        }
+        for (const auto& [item, target] : importsOf(SyntaxNodeView(from->root.get(), 0)))
+        {
+            path.push_back(target->name);
+            if (target == &module || returnsHere(target, visited, path))
+            {
+                return true;
+            }
+            path.pop_back();
+        }
+        return false;
+    }
+
+    void checkImportCycles(const SyntaxNodeView& root)
+    {
+        if (module.library)
+        {
+            return;
+        }
+        for (const auto& [item, target] : importsOf(root))
+        {
+            std::vector<std::string> path{module.name, target->name};
+            std::set<const SourceModule*> visited;
+            if (target != &module && !returnsHere(target, visited, path))
+            {
+                continue;
+            }
+            std::string chain;
+            for (const std::string& name : path)
+            {
+                chain += (chain.empty() ? "`" : " → `") + name + "`";
+            }
+            const std::vector<SyntaxToken> names = item.tokens();
+            const auto first = std::find_if(
+                names.begin(), names.end(), [](const SyntaxToken& token) { return token.kind == Identifier; });
+            const auto last = std::find_if(
+                names.rbegin(), names.rend(), [](const SyntaxToken& token) { return token.kind == Identifier; });
+            reports.push_back(Report{212, first->offset, last->end() - first->offset,
+                say("подключения образуют цикл: ", "imports form a cycle: ") + chain
+                    + say(": граф модулей ацикличен (§10, п. 4)", ": the module graph is acyclic (§10, item 4)"),
+                {}});
+        }
+    }
+
+    static std::string foldedModuleName(std::string_view name)
+    {
+        std::u32string text = decodedName(name);
+        for (char32_t& codePoint : text)
+        {
+            if ((codePoint >= U'A' && codePoint <= U'Z') || (codePoint >= U'А' && codePoint <= U'Я'))
+            {
+                codePoint += 32;
+            }
+            else if (codePoint == U'Ё')
+            {
+                codePoint = U'ё';
+            }
+        }
+        return nameKey(unicode::encodeUtf8(text));
+    }
+
+    void checkModuleNames(const SyntaxNodeView& root)
+    {
+        if (module.library || module.path.empty())
+        {
+            return;
+        }
+        const std::string own = utf8FromPath(module.path.stem());
+        const std::string key = foldedModuleName(own);
+        std::vector<std::string> others;
+        std::error_code failure;
+        for (const auto& entry : std::filesystem::directory_iterator(module.path.parent_path(), failure))
+        {
+            const std::string stem = utf8FromPath(entry.path().stem());
+            if (entry.is_regular_file() && utf8FromPath(entry.path().extension()) == ".спл" && stem != own
+                && utf8FromPath(entry.path().filename()) != "пакет.спл" && foldedModuleName(stem) == key)
+            {
+                others.push_back(stem);
+            }
+        }
+        std::sort(others.begin(), others.end());
+        for (const std::string& other : others)
+        {
+            const std::vector<SyntaxToken> tokens = root.tokens();
+            const uint32_t offset = tokens.empty() ? 0 : tokens.front().offset;
+            const uint32_t length = tokens.empty() ? 0 : tokens.front().end() - offset;
+            reports.push_back(Report{213, offset, length,
+                say("модуль `", "module `") + own + say("` совпадает с модулем `", "` matches module `") + other
+                    + say("` без учёта регистра и `е`/`ё`: в Windows и macOS это один файл (§10, п. 5)",
+                        "` ignoring case and `е`/`ё`: on Windows and macOS this is one file (§10, item 5)"),
+                {}});
         }
     }
 

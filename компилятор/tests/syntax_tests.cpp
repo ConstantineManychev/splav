@@ -12,7 +12,7 @@ namespace
 
 using namespace splav;
 
-constexpr size_t EXPECTED_CORPUS_FILES = 774;
+constexpr size_t EXPECTED_CORPUS_FILES = 810;
 constexpr size_t EXPECTED_REJECTED_FILES = 24;
 
 std::string firstDiagnostic(

@@ -18,6 +18,7 @@ struct CorpusDirectory
 {
     std::string_view name;
     bool holdsRejectedSources = false;
+    bool nested = false;
 };
 
 constexpr std::array CORPUS_DIRECTORIES = {
@@ -31,6 +32,7 @@ constexpr std::array CORPUS_DIRECTORIES = {
     CorpusDirectory{"корпус/злые-синтаксис", true},
     CorpusDirectory{"корпус/злые-имена"},
     CorpusDirectory{"корпус/злые-типы"},
+    CorpusDirectory{"корпус/злые-пакеты", false, true},
     CorpusDirectory{"библиотека/ядро"},
     CorpusDirectory{"библиотека/сеть"},
     CorpusDirectory{"модель/заголовки"},
@@ -65,12 +67,26 @@ std::vector<CorpusFile> corpusFiles(const std::filesystem::path& repositoryRoot)
     {
         std::vector<std::filesystem::path> paths;
         std::error_code failure;
-        for (const auto& entry :
-            std::filesystem::directory_iterator(repositoryRoot / pathFromUtf8(directory.name), failure))
+        const std::filesystem::path base = repositoryRoot / pathFromUtf8(directory.name);
+        const auto collect = [&paths](const std::filesystem::directory_entry& entry)
         {
-            if (utf8FromPath(entry.path().extension()) == SOURCE_EXTENSION)
+            if (entry.is_regular_file() && utf8FromPath(entry.path().extension()) == SOURCE_EXTENSION)
             {
                 paths.push_back(entry.path());
+            }
+        };
+        if (directory.nested)
+        {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(base, failure))
+            {
+                collect(entry);
+            }
+        }
+        else
+        {
+            for (const auto& entry : std::filesystem::directory_iterator(base, failure))
+            {
+                collect(entry);
             }
         }
         std::sort(paths.begin(), paths.end());
@@ -82,8 +98,9 @@ std::vector<CorpusFile> corpusFiles(const std::filesystem::path& repositoryRoot)
             {
                 const ParseMode mode = fileName == MANIFEST_NAME ? ParseMode::Manifest : ParseMode::Module;
                 const bool rejected = directory.holdsRejectedSources && !fileName.ends_with(FIXED_TWIN_SUFFIX);
-                files.push_back(CorpusFile{std::string(directory.name) + "/" + fileName, std::move(*source), mode,
-                    rejected ? expectedDiagnosticFor(path) : std::nullopt});
+                files.push_back(
+                    CorpusFile{std::string(directory.name) + "/" + utf8FromPath(path.lexically_relative(base)),
+                        std::move(*source), mode, rejected ? expectedDiagnosticFor(path) : std::nullopt});
             }
         }
     }
