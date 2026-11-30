@@ -178,6 +178,7 @@ struct ConstraintData
     const Node* returnNode = nullptr;
     Region* context = nullptr;
     const Parameter* parameter = nullptr;
+    const TypeDecl* typeDecl = nullptr;
     bool present = false;
 };
 
@@ -341,6 +342,8 @@ private:
     void destructure(const Node* target, const std::optional<Value>& value, const Node* node);
     void returnStatement(const Node* node);
     void hang(const Value& value, const Node* operand, const std::string& consumer);
+    void checkFrame(const TypePtr& type, const Node* node, const std::string& where);
+    void ordinaryObject(const TypePtr& type, const Node* node);
     void abandonPending(const Node* exit, const std::string& kind, std::ptrdiff_t bound = -1);
     void jump(const Node* node);
     void ifStatement(const Node* node);
@@ -414,6 +417,7 @@ private:
     void checkSimultaneity(const std::vector<std::vector<Region*>>& groups, const std::string& kind);
     Value closure(const Node* node, const TypePtr& expected);
     void runClosure(bool copy);
+    static const Binding* singleReference(const std::vector<Capture>& captures);
     TypePtr closureResult() const;
     Value call(const Node* node, const TypePtr& expected, const std::string& mode);
     Value callType(const TypePtr& pattern, const Node* node, const TypePtr& expected);

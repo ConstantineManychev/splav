@@ -139,6 +139,7 @@ struct TypeDecl
     Ordered<VariantFields> variants;
     bool linearExplicit = false;
     bool pinnedExplicit = false;
+    bool frame = false;
     bool capsule = false;
     std::set<std::string> labelNames;
     bool builtin = false;
@@ -273,6 +274,7 @@ private:
     bool nodeHasRegions(const Node* node, Unit* unit, const std::unordered_map<const TypeDecl*, bool>& has,
         const std::set<std::string>& parameters);
     void resolveFields(TypeDecl& decl);
+    void checkFrameField(const TypeDecl& decl, const Node* field, const TypePtr& type);
     void computeVariance(const std::vector<TypeDecl*>& decls);
     void varianceWalk(const TypePtr& type, bool invariant, std::vector<std::pair<const Type*, bool>>& parameters,
         std::vector<std::pair<Region*, bool>>& regions);

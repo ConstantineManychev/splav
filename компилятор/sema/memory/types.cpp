@@ -35,6 +35,7 @@ RegionPool::RegionPool()
 {
     staticOne = make(RegionKind::Static, "статич");
     taskOne = make(RegionKind::Task, "задача");
+    objectOne = make(RegionKind::Object, "объект");
 }
 
 Region* RegionPool::make(RegionKind kind, std::string name, Site site)
@@ -60,6 +61,11 @@ Region* RegionPool::staticRegion()
 Region* RegionPool::taskRegion()
 {
     return taskOne;
+}
+
+Region* RegionPool::objectRegion()
+{
+    return objectOne;
 }
 
 bool Type::is(TypeKind wanted) const
@@ -468,6 +474,40 @@ Region* capsuleRegion(const TypePtr& type)
     return nullptr;
 }
 
+std::vector<TypePtr> compositesIn(const TypePtr& type, int depth)
+{
+    std::vector<TypePtr> result;
+    if (depth > 8 || !type)
+    {
+        return result;
+    }
+    const auto append = [&result](const std::vector<TypePtr>& more)
+    { result.insert(result.end(), more.begin(), more.end()); };
+    switch (type->kind)
+    {
+    case TypeKind::Composite:
+        result.push_back(type);
+        for (const TypePtr& argument : type->items)
+        {
+            append(compositesIn(argument, depth + 1));
+        }
+        break;
+    case TypeKind::Optional:
+    case TypeKind::Array:
+        append(compositesIn(type->target, depth + 1));
+        break;
+    case TypeKind::Tuple:
+        for (const TypePtr& item : type->items)
+        {
+            append(compositesIn(item, depth + 1));
+        }
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
 std::vector<Region*> capsuleRegions(const TypePtr& type, int depth)
 {
     std::vector<Region*> result;
@@ -852,7 +892,7 @@ namespace
 std::string regionRepr(const Region* region)
 {
     static const char* const KINDS[] = {
-        "переменная", "статич", "задача", "параметр", "капсула", "сигнатура", "блок", "значение", "заём"};
+        "переменная", "статич", "задача", "параметр", "капсула", "сигнатура", "блок", "значение", "заём", "объект"};
     return std::string(KINDS[static_cast<size_t>(region->kind)]) + ":" + region->name + "#"
         + std::to_string(region->number);
 }

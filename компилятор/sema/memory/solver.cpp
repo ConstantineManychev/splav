@@ -416,6 +416,10 @@ std::optional<bool> Solver::statically(Region* large, Region* small)
     {
         return small->source == large;
     }
+    if (small->kind == RegionKind::Object)
+    {
+        return large->kind != RegionKind::Borrow && large->kind != RegionKind::Task;
+    }
     if (small->kind == RegionKind::Static || small->kind == RegionKind::Task || large->kind == RegionKind::Task)
     {
         return false;
@@ -580,6 +584,32 @@ void Solver::reportStatic(
             "`" + firstLine(site) + say("` уходит в задачу со ", "` escapes into a task with ") + what
                 + say(": аргументы `запуск` не держат ни заёмов, ни ссылок в арены",
                     ": `запуск` arguments hold neither borrows nor references into arenas"),
+            notes);
+        return;
+    }
+    if (large->kind == RegionKind::Borrow && small->kind == RegionKind::Object)
+    {
+        const Constraint* object = nullptr;
+        const Constraint* field = nullptr;
+        for (const Constraint* constraint : path)
+        {
+            if (object == nullptr && constraint->kind == "объект")
+            {
+                object = constraint;
+            }
+            if (field == nullptr && constraint->kind == "поле" && constraint->site.node != nullptr)
+            {
+                field = constraint;
+            }
+        }
+        const std::string name =
+            object != nullptr && object->data.typeDecl != nullptr ? object->data.typeDecl->name : "?";
+        const Site anchor = field != nullptr ? field->site : (object != nullptr ? object->site : site);
+        error(anchor, 402,
+            say("ссылка на локальное место `", "reference to local place `") + large->name
+                + say("` уходит в `", "` escapes into `") + name
+                + say("`: ссылки на стековые и линейные значения держат только `[Кадровый]`-структуры (§4.4)",
+                    "`: only `[Кадровый]` structs hold references to stack and linear values (§4.4)"),
             notes);
         return;
     }

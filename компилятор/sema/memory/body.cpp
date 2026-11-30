@@ -1058,6 +1058,43 @@ void Analysis::destructure(const Node* target, const std::optional<Value>& value
     }
 }
 
+void Analysis::checkFrame(const TypePtr& type, const Node* node, const std::string& where)
+{
+    for (const TypePtr& composite : compositesIn(type))
+    {
+        if (composite->decl != nullptr && composite->decl->frame)
+        {
+            error(siteOf(node), 402,
+                say("значение `[Кадровый]`-типа `", "value of `[Кадровый]` type `") + composite->decl->name
+                    + say("` живёт только в кадре: его не кладут в ", "` lives only in the frame: it is not put into ")
+                    + where);
+            return;
+        }
+    }
+}
+
+void Analysis::ordinaryObject(const TypePtr& type, const Node* node)
+{
+    for (const TypePtr& composite : compositesIn(type))
+    {
+        if (composite->decl == nullptr || composite->decl->frame)
+        {
+            continue;
+        }
+        for (size_t index = 0; index < composite->regions.size(); ++index)
+        {
+            if (index == 0 && capsule(composite->decl))
+            {
+                continue;
+            }
+            ConstraintData data;
+            data.present = true;
+            data.typeDecl = composite->decl;
+            constrain(composite->regions[index], program.regions.objectRegion(), siteOf(node), "объект", data);
+        }
+    }
+}
+
 void Analysis::hang(const Value& value, const Node* operand, const std::string& consumer)
 {
     if (linear(value.type))

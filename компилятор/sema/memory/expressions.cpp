@@ -514,6 +514,7 @@ Value Analysis::variantValue(
             return made;
         }
         const TypePtr created = fresh(type, siteOf(node), "вариант");
+        ordinaryObject(created, node);
         const VariantFields fields = variantOf(created, name).value_or(VariantFields{});
         std::vector<Value> values;
         const size_t hung = pending.size();
@@ -975,6 +976,7 @@ Value Analysis::compoundLiteral(const Node* node, const TypePtr&)
     if (type && type->kind == TypeKind::Composite)
     {
         TypePtr created = fresh(type, siteOf(node), "литерал");
+        ordinaryObject(created, node);
         Region* packing = nullptr;
         if (capsuleRegion(created) != nullptr)
         {
@@ -1332,6 +1334,7 @@ Value Analysis::closure(const Node* node, const TypePtr& expected)
     std::vector<Region*> captured;
     RegionMap replacements;
     std::string kind = "замыкание";
+    const Binding* single = node->op == "копия" ? nullptr : singleReference(inner->captures);
     for (const Capture& entry : inner->captures)
     {
         PlacePtr outer = std::make_shared<Place>();
@@ -1340,9 +1343,17 @@ Value Analysis::closure(const Node* node, const TypePtr& expected)
         outer->tracked = true;
         outer->writable = entry.outer->mutableAccess;
         outer->node = node;
+        if (entry.outer == single)
+        {
+            const Value value = read(outer, node, "чтение");
+            replacements[entry.region] = value.type->region;
+            captured.push_back(value.type->region);
+            continue;
+        }
         if (node->op == "копия")
         {
             const Value value = read(outer, node, "значение");
+            checkFrame(value.type, node, "`функ[копия]`");
             for (Region* region : regionsOf(value.type))
             {
                 captured.push_back(region);
@@ -1360,6 +1371,10 @@ Value Analysis::closure(const Node* node, const TypePtr& expected)
         captured.push_back(loan);
     }
     result = result ? substitute(result, replacements) : voidType();
+    if (nested.context != nullptr && std::find(captured.begin(), captured.end(), nested.context) == captured.end())
+    {
+        captured.push_back(nested.context);
+    }
     std::vector<TypePtr> parameters;
     for (const Parameter& parameter : nested.parameters)
     {
@@ -1369,6 +1384,22 @@ Value Analysis::closure(const Node* node, const TypePtr& expected)
     Value value = make(functionType(kind, std::move(parameters), result, std::move(captured)), node, currentNumber());
     value.tracked = tracked;
     return value;
+}
+
+const Binding* Analysis::singleReference(const std::vector<Capture>& captures)
+{
+    if (captures.size() != 1)
+    {
+        return nullptr;
+    }
+    const Capture& entry = captures.front();
+    const TypePtr& type = entry.outer->type;
+    if (entry.outer->mutableAccess || type->kind != TypeKind::Reference || type->mutableAccess
+        || entry.kinds.contains("запись") || entry.kinds.contains("перемещение"))
+    {
+        return nullptr;
+    }
+    return entry.outer;
 }
 
 void Analysis::runClosure(bool copy)
@@ -1884,6 +1915,7 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
             "аргумент", data);
         if (inSpawn)
         {
+            checkFrame(passed.value.type, passed.argument, "`запуск`");
             for (Region* region : regionsOf(passed.value.type))
             {
                 ConstraintData task;
@@ -1957,6 +1989,23 @@ Value Analysis::callFunction(FunctionDecl& callee, PlacePtr receiver, const std:
         hold(receiverValue, at->number);
     }
     TypePtr result = callee.result ? substitute(callee.result, theta, &types) : voidType();
+    ordinaryObject(result, node);
+    if (callee.unit->name == PRELUDE && owner && owner->kind == TypeKind::Composite
+        && (owner->decl->name == "Уник" || owner->decl->name == "Массив"))
+    {
+        std::vector<TypePtr> held = owner->items;
+        for (const std::string& name : callee.ownerParameters)
+        {
+            if (const auto found = types.find(nameKey(name)); found != types.end())
+            {
+                held.push_back(found->second);
+            }
+        }
+        for (const TypePtr& item : held)
+        {
+            checkFrame(item, node, "`" + owner->decl->name + "`");
+        }
+    }
     if (callee.unit->name == MEMORY && callee.name == "данные" && result->kind == TypeKind::Reference)
     {
         Region* loan = result->region;
@@ -2251,6 +2300,7 @@ void Analysis::instantiate(FunctionDecl& callee, const TypeMap& types, const Nod
 
 void Analysis::checkChannelType(const TypePtr& type, const Node* node, FunctionDecl& callee)
 {
+    checkFrame(type, node, say("канал", "a channel"));
     for (Region* region : regionsOf(type))
     {
         ConstraintData data;
@@ -2398,6 +2448,7 @@ Value Analysis::allocate(const std::vector<const Node*>& arguments, const Node* 
                 + say("` нельзя разместить в регионе: сброс региона потерял бы его",
                     "` cannot be placed in a region: resetting the region would lose it"));
     }
+    checkFrame(value->type, arguments.back(), say("регион", "a region"));
     const TypePtr object = fresh(value->type, siteOf(node), "объект");
     ConstraintData data;
     data.present = true;

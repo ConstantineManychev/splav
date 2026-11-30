@@ -44,6 +44,7 @@ enum class RegionKind : uint8_t
     Block,
     Value,
     Borrow,
+    Object,
 };
 
 struct Region
@@ -77,12 +78,14 @@ public:
     Region* variable(std::string origin, Site site = {});
     Region* staticRegion();
     Region* taskRegion();
+    Region* objectRegion();
 
 private:
     std::deque<Region> regions;
     uint64_t next = 1;
     Region* staticOne = nullptr;
     Region* taskOne = nullptr;
+    Region* objectOne = nullptr;
 };
 
 enum class TypeKind : uint8_t
@@ -170,6 +173,7 @@ std::optional<VariantFields> variantOf(const TypePtr& composite, const std::stri
 bool capsule(const TypeDecl* decl);
 Region* capsuleRegion(const TypePtr& type);
 std::vector<Region*> capsuleRegions(const TypePtr& type, int depth = 0);
+std::vector<TypePtr> compositesIn(const TypePtr& type, int depth = 0);
 bool containsCapsule(const TypePtr& type, int depth = 0);
 TypePtr replaceCapsules(const TypePtr& type, const std::function<Region*(const TypePtr&)>& create, int depth = 0);
 bool linear(const TypePtr& type);

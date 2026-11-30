@@ -293,6 +293,7 @@ void Program::collectDeclarations(Unit& unit)
             decl.node = item;
             decl.linearExplicit = attributes.contains("Линейный");
             decl.pinnedExplicit = attributes.contains("Закреплённый");
+            decl.frame = attributes.contains("Кадровый");
             decl.builtin = attributes.contains("Встроено");
             for (const Node* parameter : item->ownerParameters)
             {
@@ -649,6 +650,27 @@ TypeDecl* Program::typeByPath(Unit* unit, const Node* node)
     return nullptr;
 }
 
+void Program::checkFrameField(const TypeDecl& decl, const Node* field, const TypePtr& type)
+{
+    if (decl.frame)
+    {
+        return;
+    }
+    for (const TypePtr& composite : compositesIn(type))
+    {
+        if (composite->decl != nullptr && composite->decl->frame)
+        {
+            declarationErrors.push_back(DeclarationError{decl.unit, siteOf(field), 402,
+                "`" + decl.name + say("` держит `[Кадровый]`-тип `", "` holds `[Кадровый]` type `")
+                    + composite->decl->name
+                    + say("`: кадровое значение живёт только в кадре — в привязках и полях `[Кадровый]`-структур",
+                        "`: a frame value lives only in the frame — in bindings and fields of `[Кадровый]` structs"),
+                {}, {}});
+            return;
+        }
+    }
+}
+
 void Program::resolveFields(TypeDecl& decl)
 {
     TypeScope scope{decl.unit, {}, nullptr};
@@ -680,6 +702,10 @@ void Program::resolveFields(TypeDecl& decl)
                 fields.emplace_back(field.label, resolveType(field.value, scope, regionFor, true));
             }
             decl.variants.set(nameKey(*variant->name), fields);
+            for (size_t index = 0; index < fields.size(); ++index)
+            {
+                checkFrameField(decl, variant->labeled[index].value, fields[index].second);
+            }
         }
         return;
     }
@@ -689,6 +715,7 @@ void Program::resolveFields(TypeDecl& decl)
         const std::string key = nameKey(*field->name);
         const TypePtr type = resolveType(field->type, scope, regionFor, true);
         decl.fields.set(key, type);
+        checkFrameField(decl, field, type);
         if (field->open)
         {
             decl.openFields.insert(key);
