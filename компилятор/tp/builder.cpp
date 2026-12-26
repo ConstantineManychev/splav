@@ -486,17 +486,42 @@ private:
             return convert(coerce(std::move(node), target->inner), target, "есть");
         }
         if (from->kind == TypeKind::Reference && target->kind != TypeKind::Reference
-            && target->kind != TypeKind::Pointer
-            && !(from->inner->kind == TypeKind::Array && target->kind == TypeKind::Slice))
+            && target->kind != TypeKind::Pointer && copiedThroughReference(from->inner))
         {
             return coerce(deref(std::move(node)), target);
         }
-        if (target->kind == TypeKind::Reference && from->kind != TypeKind::Reference)
+        if (target->kind == TypeKind::Reference && from->kind == TypeKind::Function)
         {
             const TypePtr borrowed = referenceTo(from, target->mutableAccess);
             return coerce(wrap(Op::Borrow, borrowed, std::move(node), target->mutableAccess ? "изм" : ""), target);
         }
         return coerceSameShape(std::move(node), from, target);
+    }
+
+    static bool copiedThroughReference(const TypePtr& type)
+    {
+        switch (type->kind)
+        {
+        case TypeKind::Reference:
+        case TypeKind::Array:
+        case TypeKind::Tuple:
+        case TypeKind::Optional:
+        case TypeKind::Vector:
+            return false;
+        case TypeKind::Named:
+            return type->decl->kind == DeclKind::Enum
+                && std::all_of(type->decl->variants.begin(), type->decl->variants.end(),
+                    [](const VariantDecl& variant) { return variant.payload.empty(); });
+        default:
+            return true;
+        }
+    }
+
+    static Node rejected(Node node, const TypePtr& target)
+    {
+        Node failed = convert(std::move(node), unknownType(), "нет неявного приведения к " + typeName(target));
+        failed.op = Op::Error;
+        return failed;
     }
 
     static Node coerceSameShape(Node node, const TypePtr& from, const TypePtr& target)
@@ -505,13 +530,18 @@ private:
         {
             const TypePtr left = from->inner;
             const TypePtr right = target->inner;
+            const bool callable = left->kind == TypeKind::Function && right->kind == TypeKind::Function;
+            if (target->mutableAccess && !from->mutableAccess && !callable)
+            {
+                return rejected(std::move(node), target);
+            }
             if (sameType(left, right))
             {
                 return convert(std::move(node), target, "общая");
             }
             if (left->kind == TypeKind::Array && right->kind == TypeKind::Slice)
             {
-                return convert(std::move(node), target, "в-срез");
+                return rejected(std::move(node), target);
             }
             if (isDyn(right))
             {
@@ -525,13 +555,11 @@ private:
         }
         if (from->kind == TypeKind::Slice && target->kind == TypeKind::Slice)
         {
+            if (target->mutableAccess && !from->mutableAccess)
+            {
+                return rejected(std::move(node), target);
+            }
             return convert(std::move(node), target, from->builtin == SENTINEL ? "без-нуля" : "общий");
-        }
-        if ((from->kind == TypeKind::Array
-                || (from->kind == TypeKind::Reference && from->inner->kind == TypeKind::Array))
-            && target->kind == TypeKind::Slice)
-        {
-            return convert(std::move(node), target, "в-срез");
         }
         if (target->kind == TypeKind::Pointer && (from->kind == TypeKind::Reference || from->kind == TypeKind::Pointer))
         {
@@ -556,9 +584,7 @@ private:
         {
             return convert(std::move(node), target, "итог");
         }
-        Node failed = convert(std::move(node), unknownType(), "нет неявного приведения к " + typeName(target));
-        failed.op = Op::Error;
-        return failed;
+        return rejected(std::move(node), target);
     }
 
     Node expression(const SyntaxNodeView& node)
@@ -1192,6 +1218,18 @@ private:
         return built;
     }
 
+    static void shareSlices(Node& left, Node& right)
+    {
+        if (!left.type || !right.type || left.type->kind != TypeKind::Slice || right.type->kind != TypeKind::Slice
+            || left.type->mutableAccess == right.type->mutableAccess)
+        {
+            return;
+        }
+        Node& writable = left.type->mutableAccess ? left : right;
+        const TypePtr shared = left.type->mutableAccess ? right.type : left.type;
+        writable = coerce(std::move(writable), shared);
+    }
+
     Node comparison(const SyntaxNodeView& node)
     {
         const std::vector<SyntaxNodeView> operands = node.nodes();
@@ -1224,6 +1262,7 @@ private:
         {
             left = coerce(std::move(left), right.type);
         }
+        shareSlices(left, right);
         const SyntaxKind kind = operators.front().kind;
         const bool equality = kind == EqEq || kind == NotEq;
         if (left.type && left.type->kind == TypeKind::Named)
@@ -1410,7 +1449,9 @@ private:
         retype(node, sizeType());
         if (node.type && !sameType(node.type, sizeType()))
         {
-            return convert(std::move(node), sizeType(), "индекс");
+            Node failed = convert(std::move(node), unknownType(), "индекс не `разм`");
+            failed.op = Op::Error;
+            return failed;
         }
         return node;
     }
@@ -2362,7 +2403,7 @@ private:
         else if (type && (type->kind == TypeKind::Slice || type->kind == TypeKind::Array))
         {
             built.children.push_back(deref(std::move(sequence)));
-            type = referenceTo(type->inner, type->mutableAccess && mutableBinding);
+            type = referenceTo(type->inner, mutableBinding);
         }
         else
         {

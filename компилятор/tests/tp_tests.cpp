@@ -1,4 +1,7 @@
 #include "interp/comptime.hpp"
+#include "sema/checker.hpp"
+#include "sema/memory/check.hpp"
+#include "sema/names.hpp"
 #include "sema/program.hpp"
 #include "support/file_io.hpp"
 #include "support/utf8_path.hpp"
@@ -38,6 +41,32 @@ std::string violationsText(const tp::Program& program)
     for (const tp::Violation& violation : tp::validate(program))
     {
         text += violation.function + ": " + violation.message + "\n";
+    }
+    return text;
+}
+
+std::string diagnosticsText(const std::filesystem::path& root, const std::filesystem::path& file)
+{
+    Program program(findPackageRoot(file), root / pathFromUtf8("библиотека"));
+    Module* entry = program.loadEntry(file);
+    if (entry == nullptr)
+    {
+        return "не читается";
+    }
+    std::vector<Report> reports = resolveNames(program, *entry, Language::Russian, makeComptimeEvaluator);
+    if (reports.empty())
+    {
+        reports = checkTypes(program, *entry, Language::Russian, makeComptimeEvaluator);
+    }
+    if (reports.empty())
+    {
+        reports = memory::checkMemory(
+            program, *entry, root / pathFromUtf8("модель/заголовки"), Language::Russian, makeComptimeEvaluator);
+    }
+    std::string text;
+    for (const Report& report : reports)
+    {
+        text += renderReport(report, entry->source, Language::Russian) + "\n";
     }
     return text;
 }
@@ -110,6 +139,7 @@ SPLAV_TEST(dumpsGoldenPrograms, "тп: эталонный дамп с явным
         const std::optional<std::string> expected = readFile(golden);
         context.expect(expected.has_value(), "есть эталон .тп");
         const tp::Program program = typed(context.root(), file);
+        context.expectEqual(diagnosticsText(context.root(), file), std::string(), "диагностики эталона");
         context.expectEqual(violationsText(program), std::string(), "валидатор");
         context.expectEqual(tp::dump(program), expected.value_or(""), utf8FromPath(file.filename()));
         ++examples;

@@ -16,6 +16,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace splav
@@ -34,6 +35,7 @@ struct LocalInfo
 {
     TypePtr type;
     uint32_t declared = 0;
+    bool mutableBinding = false;
 };
 
 struct TypeContext
@@ -981,6 +983,8 @@ private:
             }
         }
         const bool method = signature.hasToken(Dot);
+        selfMutable = mutatesSelf(signature);
+        selfReference = borrowsSelf(signature);
         if (names.empty())
         {
             return;
@@ -1343,7 +1347,7 @@ private:
             const std::vector<SyntaxNodeView> parts = parameter.nodes();
             const TypePtr type =
                 parameter.hasToken(Ellipsis) || parts.empty() ? unknownType() : resolveType(parts.front(), context);
-            bind(*name, type);
+            bind(*name, type, parameter.hasToken(KwMut));
         }
         (void)selfType;
     }
@@ -1370,10 +1374,22 @@ private:
         return type;
     }
 
-    TypePtr selfValueType(const SyntaxNodeView& node) const
+    TypePtr selfValueType() const
     {
-        (void)node;
-        return typeContext.selfType ? typeContext.selfType : unknownType();
+        const TypePtr owner = typeContext.selfType ? typeContext.selfType : unknownType();
+        return selfReference ? referenceTo(owner, selfMutable) : owner;
+    }
+
+    static bool borrowsSelf(const SyntaxNodeView& signature)
+    {
+        const SyntaxNodeView list = signature.node(ParamList);
+        if (!list)
+        {
+            return false;
+        }
+        const std::vector<SyntaxNodeView> parameters = list.nodes();
+        return std::any_of(parameters.begin(), parameters.end(),
+            [](const SyntaxNodeView& parameter) { return parameter.hasToken(KwSelf) && parameter.hasToken(Amp); });
     }
 
     void checkBlock(const SyntaxNodeView& block)
@@ -1386,9 +1402,9 @@ private:
         scopes.pop_back();
     }
 
-    void bind(const SyntaxToken& name, const TypePtr& type)
+    void bind(const SyntaxToken& name, const TypePtr& type, bool mutableBinding = false)
     {
-        scopes.back()[nameKey(name.text)] = LocalInfo{type, name.offset};
+        scopes.back()[nameKey(name.text)] = LocalInfo{type, name.offset, mutableBinding};
         if (facts != nullptr)
         {
             facts->locals[name.offset] = refined(type);
@@ -1451,6 +1467,18 @@ private:
             return builtinType("в64");
         }
         return type ? type : unknownType();
+    }
+
+    void expectSize(const TypePtr& actual, const SyntaxNodeView& node)
+    {
+        const TypePtr value = valueOf(actual);
+        const TypePtr size = builtinType("разм");
+        if (isNumeric(value) && value->builtin != "разм" && openComptime == 0)
+        {
+            reportConversion(size, value, node);
+            return;
+        }
+        expectCompatible(value, size, node, SyntaxNodeView());
     }
 
     void expectCondition(const SyntaxNodeView& node)
@@ -1666,6 +1694,17 @@ private:
         case Block:
             checkBlock(statement);
             return;
+        case UnsafeStmt:
+            ++unsafeDepth;
+            for (const SyntaxNodeView& child : statement.nodes())
+            {
+                checkBlock(child);
+            }
+            --unsafeDepth;
+            return;
+        case DeferStmt:
+            checkDefer(statement);
+            return;
         default:
             for (const SyntaxNodeView& child : statement.nodes())
             {
@@ -1704,7 +1743,7 @@ private:
         }
         if (name)
         {
-            bind(*name, declared ? declared : settled(value));
+            bind(*name, declared ? declared : settled(value), statement.hasToken(KwMut));
         }
     }
 
@@ -1815,7 +1854,7 @@ private:
         const TypePtr anchor = valueOf(target);
         const TypePtr result =
             combine(target, compoundBase(operation), value, isNumeric(anchor) ? anchor : unknownType(), statement);
-        expectCompatible(result, anchor, value, SyntaxNodeView());
+        requireCompatible(result, anchor, value);
     }
 
     void destructure(const SyntaxNodeView& target, const TypePtr& value)
@@ -1943,18 +1982,153 @@ private:
                 discarded.insert(child.offset());
             }
             const TypePtr type = infer(child, unknownType());
-            if (!isCallExpression(child) || !isKnown(type) || type->kind == TypeKind::Void
-                || type->kind == TypeKind::Never)
+            if (child.kind() != MatchExpr)
             {
-                continue;
+                expectConsumed(child, type);
             }
-            const std::string hint = isResultType(type)
-                ? say(": его разбирает `выбор`, пробрасывает `попытка` или отбрасывает `_ =`",
-                      ": handle it with `выбор`, propagate it with `попытка` or discard it with `_ =`")
-                : say(": его отбрасывают явно — `_ =`", ": discard it explicitly with `_ =`");
-            reportNode(306, child,
-                say("значение типа `", "value of type `") + show(type) + say("` отброшено", "` is discarded") + hint);
         }
+    }
+
+    void expectConsumed(const SyntaxNodeView& node, const TypePtr& type)
+    {
+        if (!isKnown(type) || type->kind == TypeKind::Void || type->kind == TypeKind::Never || openComptime > 0)
+        {
+            return;
+        }
+        const std::string hint = isResultType(type)
+            ? say(": его разбирает `выбор`, пробрасывает `попытка` или отбрасывает `_ =`",
+                  ": handle it with `выбор`, propagate it with `попытка` or discard it with `_ =`")
+            : say(": его отбрасывают явно — `_ =`", ": discard it explicitly with `_ =`");
+        reportNode(306, node,
+            say("значение типа `", "value of type `") + show(type) + say("` отброшено", "` is discarded") + hint);
+    }
+
+    void checkDefer(const SyntaxNodeView& statement)
+    {
+        for (const SyntaxNodeView& child : statement.nodes())
+        {
+            if (child.kind() == Block)
+            {
+                checkBlock(child);
+            }
+            else if (isExpressionKind(child))
+            {
+                expectConsumed(child, infer(child, unknownType()));
+            }
+            else
+            {
+                checkStatement(child);
+            }
+        }
+    }
+
+    static bool mutatesSelf(const SyntaxNodeView& signature)
+    {
+        const SyntaxNodeView list = signature.node(ParamList);
+        if (!list)
+        {
+            return false;
+        }
+        const std::vector<SyntaxNodeView> parameters = list.nodes();
+        return std::any_of(parameters.begin(), parameters.end(), [](const SyntaxNodeView& parameter)
+        { return parameter.hasToken(KwSelf) && parameter.hasToken(Amp) && parameter.hasToken(KwMut); });
+    }
+
+    TypePtr seen(const SyntaxNodeView& node) const
+    {
+        const auto found = inferredTypes.find(nodeKey(node));
+        return found != inferredTypes.end() ? refined(found->second) : unknownType();
+    }
+
+    bool mutablePlace(const SyntaxNodeView& node) const
+    {
+        const TypePtr type = seen(node);
+        const std::vector<SyntaxNodeView> parts = node.nodes();
+        switch (node.kind())
+        {
+        case NameExpr:
+        {
+            if (node.hasToken(KwSelf))
+            {
+                return selfMutable;
+            }
+            const std::optional<SyntaxToken> name = node.token(Identifier);
+            const LocalInfo* found = name ? local(nameKey(name->text)) : nullptr;
+            if (found == nullptr)
+            {
+                return !name || declarations.lookup(&module, nameKey(name->text)) == nullptr;
+            }
+            const TypePtr held = refined(found->type);
+            if (held && held->kind == TypeKind::Reference)
+            {
+                return held->mutableAccess;
+            }
+            return found->mutableBinding || (held && held->kind == TypeKind::Slice && held->mutableAccess)
+                || !isKnown(held);
+        }
+        case FieldExpr:
+        {
+            if (parts.empty())
+            {
+                return true;
+            }
+            const TypePtr object = seen(parts.front());
+            if (object->kind == TypeKind::Reference)
+            {
+                return object->mutableAccess;
+            }
+            return object->kind == TypeKind::Pointer || mutablePlace(parts.front());
+        }
+        case IndexExpr:
+        {
+            if (parts.empty())
+            {
+                return true;
+            }
+            const TypePtr base = seen(parts.front());
+            const TypePtr sequence = stripReferences(base);
+            if (sequence && sequence->kind == TypeKind::Slice)
+            {
+                return sequence->mutableAccess;
+            }
+            return base->kind == TypeKind::Reference ? base->mutableAccess : mutablePlace(parts.front());
+        }
+        case ParenExpr:
+            return parts.empty() || mutablePlace(parts.front());
+        case PrefixExpr:
+        {
+            if (parts.empty())
+            {
+                return true;
+            }
+            const TypePtr operand = seen(parts.front());
+            if (node.hasToken(Star))
+            {
+                return operand->kind != TypeKind::Reference || operand->mutableAccess;
+            }
+            return mutablePlace(parts.front());
+        }
+        default:
+            return type->kind != TypeKind::Reference || type->mutableAccess;
+        }
+    }
+
+    void expectMutable(const SyntaxNodeView& place, const std::string& action)
+    {
+        if (openComptime > 0 || mutablePlace(place))
+        {
+            return;
+        }
+        SyntaxNodeView root = place;
+        while (!root.nodes().empty() && root.kind() != NameExpr)
+        {
+            root = root.nodes().front();
+        }
+        const std::optional<SyntaxToken> name = root.token(Identifier);
+        const std::string subject = name ? normalizedName(name->text) : text(place);
+        reportNode(330, place,
+            say("`", "`") + subject + say("` неизменяема, а ", "` is immutable, but ") + action
+                + say(": объявите `изм` или возьмите `&изм`", ": declare it with `изм` or take `&изм`"));
     }
 
     void checkDiscard(const SyntaxNodeView& statement)
@@ -2215,7 +2389,93 @@ private:
         if (!compatible(actual, expected))
         {
             reportMismatch(actual, expected, node, declaredAt, std::move(noteText));
+            return;
         }
+        if (const std::optional<std::string> hint = implicitProblem(actual, expected))
+        {
+            const uint32_t length = static_cast<uint32_t>(text(node).size());
+            reportNode(303, node,
+                say("ожидался тип `", "expected type `") + show(refined(expected)) + say("`, а получен `", "`, found `")
+                    + show(refined(actual)) + "`",
+                {ReportNote{node.offset(), length, *hint}});
+        }
+    }
+
+    static bool copiedThroughReference(const TypePtr& type)
+    {
+        if (!type)
+        {
+            return true;
+        }
+        switch (type->kind)
+        {
+        case TypeKind::Reference:
+        case TypeKind::Array:
+        case TypeKind::Tuple:
+        case TypeKind::Optional:
+        case TypeKind::Vector:
+            return false;
+        case TypeKind::Named:
+            return type->decl->kind == DeclKind::Enum
+                && std::all_of(type->decl->variants.begin(), type->decl->variants.end(),
+                    [](const VariantDecl& variant) { return variant.payload.empty(); });
+        default:
+            return true;
+        }
+    }
+
+    std::optional<std::string> implicitProblem(const TypePtr& given, const TypePtr& wanted) const
+    {
+        const TypePtr actual = refined(given);
+        TypePtr expected = refined(wanted);
+        if (openComptime > 0 || opaque(actual) || opaque(expected) || actual->kind == TypeKind::Never)
+        {
+            return std::nullopt;
+        }
+        while (expected->kind == TypeKind::Optional && actual->kind != TypeKind::Optional
+            && !(actual->kind == TypeKind::Reference && actual->inner && actual->inner->kind == TypeKind::Optional))
+        {
+            expected = refined(expected->inner);
+        }
+        const bool actualReference = actual->kind == TypeKind::Reference;
+        const bool expectedReference = expected->kind == TypeKind::Reference;
+        const TypePtr from = actualReference ? refined(actual->inner) : actual;
+        const TypePtr to = expectedReference ? refined(expected->inner) : expected;
+        if (!from || !to || opaque(from) || opaque(to) || from->kind == TypeKind::Parameter
+            || to->kind == TypeKind::Parameter)
+        {
+            return std::nullopt;
+        }
+        const bool callable = from->kind == TypeKind::Function && to->kind == TypeKind::Function;
+        if (from->kind == TypeKind::Array && to->kind == TypeKind::Slice)
+        {
+            return say("массив в срез не превращается сам: напишите `x[..]`",
+                "an array does not become a slice implicitly: write `x[..]`");
+        }
+        if (from->kind == TypeKind::Slice && to->kind == TypeKind::Slice && to->mutableAccess && !from->mutableAccess)
+        {
+            return say("срез для чтения не становится `[]изм`: берите срез изменяемого массива",
+                "a read slice does not become `[]изм`: slice a mutable array");
+        }
+        if (actualReference && expectedReference)
+        {
+            if (expected->mutableAccess && !actual->mutableAccess && !callable)
+            {
+                return say("ссылка для чтения не становится изменяемой: напишите `&изм`",
+                    "a shared reference does not become mutable: write `&изм`");
+            }
+            return std::nullopt;
+        }
+        if (actualReference && expected->kind != TypeKind::Pointer && !copiedThroughReference(from))
+        {
+            return say("значение из ссылки копируют явно: `*ссылка`",
+                "copy the value out of a reference explicitly: `*reference`");
+        }
+        if (expectedReference && !actualReference && !callable)
+        {
+            return say("ссылку берут явно: `&значение`", "take the reference explicitly: `&value`");
+        }
+        return std::nullopt;
     }
 
     void reportMismatch(const TypePtr& actual, const TypePtr& expected, const SyntaxNodeView& node,
@@ -2423,10 +2683,24 @@ private:
             }
             else if (iteration)
             {
-                const TypePtr element = iterationElement(infer(child, unknownType()), child);
+                const TypePtr source = infer(child, unknownType());
+                const bool mutableLoop = statement.hasToken(KwMut);
+                const TypePtr sequence = stripReferences(source);
+                if (mutableLoop && sequence && (sequence->kind == TypeKind::Slice || sequence->kind == TypeKind::Array))
+                {
+                    const bool writable =
+                        sequence->kind == TypeKind::Slice ? sequence->mutableAccess : mutablePlace(child);
+                    if (!writable)
+                    {
+                        reportNode(330, child,
+                            say("`цикл изм` изменяет элементы, а `", "`цикл изм` mutates elements, but `") + text(child)
+                                + say("` только для чтения", "` is read-only"));
+                    }
+                }
+                const TypePtr element = iterationElement(source, child, mutableLoop);
                 if (pattern)
                 {
-                    bindPattern(pattern, element);
+                    bindPattern(pattern, element, mutableLoop);
                 }
             }
             else
@@ -2437,13 +2711,13 @@ private:
         scopes.pop_back();
     }
 
-    TypePtr iterationElement(const TypePtr& source, const SyntaxNodeView& node)
+    TypePtr iterationElement(const TypePtr& source, const SyntaxNodeView& node, bool mutableLoop)
     {
         TypePtr iterated = refined(stripReferences(source));
         if (opaque(iterated) || iterated->kind == TypeKind::Slice || iterated->kind == TypeKind::Array
             || (iterated->kind == TypeKind::Named && iterated->decl->key == "Диапазон"))
         {
-            return elementOf(source);
+            return elementOf(source, mutableLoop);
         }
         if (!iterated || iterated->kind != TypeKind::Named)
         {
@@ -2455,7 +2729,9 @@ private:
             if (const FunctionInfo* next = inherentMethod(iterated, "след"))
             {
                 const std::optional<CallFact> own = takeCall(node);
+                const bool hidden = std::exchange(hiddenReceiver, true);
                 const TypePtr result = callFunction(*next, node, {}, iterated, true, unknownType());
+                hiddenReceiver = hidden;
                 noteIteration(node, own);
                 return result && result->kind == TypeKind::Optional ? result->inner : unknownType();
             }
@@ -2465,7 +2741,9 @@ private:
                 break;
             }
             const std::optional<CallFact> own = takeCall(node);
+            const bool hidden = std::exchange(hiddenReceiver, true);
             iterated = stripReferences(callFunction(*iterator, node, {}, iterated, true, unknownType()));
+            hiddenReceiver = hidden;
             noteIteration(node, own);
             if (!iterated || iterated->kind != TypeKind::Named)
             {
@@ -2512,7 +2790,7 @@ private:
                     "built in"));
     }
 
-    TypePtr elementOf(const TypePtr& source)
+    TypePtr elementOf(const TypePtr& source, bool mutableLoop)
     {
         const TypePtr stripped = stripReferences(source);
         if (!stripped)
@@ -2521,7 +2799,7 @@ private:
         }
         if (stripped->kind == TypeKind::Slice || stripped->kind == TypeKind::Array)
         {
-            return referenceTo(stripped->inner, stripped->mutableAccess);
+            return referenceTo(stripped->inner, mutableLoop);
         }
         if (stripped->kind == TypeKind::Named && stripped->decl->key == "Диапазон" && !stripped->arguments.empty())
         {
@@ -2530,7 +2808,7 @@ private:
         return unknownType();
     }
 
-    void bindPattern(const SyntaxNodeView& pattern, const TypePtr& type)
+    void bindPattern(const SyntaxNodeView& pattern, const TypePtr& type, bool mutableBinding = false)
     {
         if (facts != nullptr)
         {
@@ -2551,7 +2829,7 @@ private:
             }
             if (path.size() == 1 && pattern.nodes().empty() && !startsUppercase(path.front().text))
             {
-                bind(path.front(), settled(type));
+                bind(path.front(), settled(type), mutableBinding);
                 return;
             }
             const TypePtr stripped = stripReferences(type);
@@ -2577,11 +2855,11 @@ private:
                     ++index;
                     for (const SyntaxNodeView& inner : argument.nodes())
                     {
-                        bindPattern(inner, element);
+                        bindPattern(inner, element, mutableBinding);
                     }
                     if (argument.kind() == PatternField && argument.nodes().empty() && label)
                     {
-                        bind(*label, settled(element));
+                        bind(*label, settled(element), mutableBinding);
                     }
                 }
             }
@@ -2590,7 +2868,7 @@ private:
         case BindingPattern:
             if (const std::optional<SyntaxToken> name = pattern.token(Identifier))
             {
-                bind(*name, settled(type));
+                bind(*name, settled(type), mutableBinding || pattern.hasToken(KwMut));
             }
             return;
         case TuplePattern:
@@ -2599,7 +2877,7 @@ private:
             {
                 for (const SyntaxNodeView& element : pattern.nodes())
                 {
-                    bindPattern(element, type);
+                    bindPattern(element, type, mutableBinding);
                 }
                 return;
             }
@@ -2608,7 +2886,7 @@ private:
             for (const SyntaxNodeView& element : pattern.nodes())
             {
                 const bool tuple = stripped && stripped->kind == TypeKind::Tuple && index < stripped->arguments.size();
-                bindPattern(element, tuple ? stripped->arguments[index] : unknownType());
+                bindPattern(element, tuple ? stripped->arguments[index] : unknownType(), mutableBinding);
                 ++index;
             }
             return;
@@ -2616,7 +2894,7 @@ private:
         case OrPattern:
             for (const SyntaxNodeView& alternative : pattern.nodes())
             {
-                bindPattern(alternative, type);
+                bindPattern(alternative, type, mutableBinding);
             }
             return;
         default:
@@ -2799,6 +3077,10 @@ private:
     Denoted denote(const SyntaxNodeView& node)
     {
         const Denoted denoted = denoteExpression(node);
+        if (denoted.kind == Denotes::Value && denoted.type)
+        {
+            inferredTypes[nodeKey(node)] = denoted.type;
+        }
         if (facts != nullptr && denoted.kind == Denotes::Value && denoted.type)
         {
             facts->types[nodeKey(node)] = refined(denoted.type);
@@ -2825,7 +3107,7 @@ private:
             if (node.hasToken(KwSelf))
             {
                 noteName(node, NameFact{NameKind::Self, 0, nullptr, nullptr, {}, {}, {}});
-                return Denoted{Denotes::Value, selfValueType(node), nullptr, nullptr};
+                return Denoted{Denotes::Value, selfValueType(), nullptr, nullptr};
             }
             if (node.hasToken(KwSelfType))
             {
@@ -3023,6 +3305,10 @@ private:
     TypePtr infer(const SyntaxNodeView& node, const TypePtr& expected)
     {
         TypePtr type = inferExpression(node, expected);
+        if (type)
+        {
+            inferredTypes[nodeKey(node)] = type;
+        }
         if (facts != nullptr && type)
         {
             facts->types[nodeKey(node)] = refined(type);
@@ -3075,7 +3361,7 @@ private:
                 const TypePtr scrutinee = infer(parts.front(), unknownType());
                 if (parts.size() > 1 && !node.hasToken(KwNot))
                 {
-                    bindPattern(parts[1], scrutinee);
+                    bindPattern(parts[1], scrutinee, mutablePlace(parts.front()));
                 }
             }
             return builtinType("бул");
@@ -3103,7 +3389,20 @@ private:
             }
             const TypePtr inner = infer(
                 parts.back(), expected && expected->kind == TypeKind::Reference ? expected->inner : unknownType());
-            return referenceTo(inner, node.hasToken(KwMut));
+            const bool mutableAccess = node.hasToken(KwMut);
+            if (mutableAccess)
+            {
+                expectMutable(
+                    parts.back(), say("`&изм` берут только от изменяемого места", "`&изм` needs a mutable place"));
+            }
+            if (parts.back().kind() == IndexExpr && inner && inner->kind == TypeKind::Slice
+                && parts.back().node(RangeExpr))
+            {
+                auto slice = std::make_shared<Type>(*inner);
+                slice->mutableAccess = mutableAccess;
+                return slice;
+            }
+            return referenceTo(inner, mutableAccess);
         }
         case IndexExpr:
             return inferIndex(node);
@@ -3122,6 +3421,13 @@ private:
             return inferClosure(node, expected);
         case RangeExpr:
             return inferRange(node);
+        case AsmExpr:
+            expectUnsafe(node, say("ассемблерная вставка", "inline assembly"));
+            for (const SyntaxNodeView& child : node.nodes())
+            {
+                infer(child, unknownType());
+            }
+            return unknownType();
         case TogetherExpr:
             return inferTogether(node);
         default:
@@ -3655,7 +3961,7 @@ private:
             }
             auto slice = std::make_shared<Type>();
             slice->kind = TypeKind::Slice;
-            slice->mutableAccess = receiver->mutableAccess;
+            slice->mutableAccess = node.child(0).kind() == FieldExpr && mutablePlace(node.child(0).child(0));
             slice->inner = receiver->inner;
             auto pair = std::make_shared<Type>();
             pair->kind = TypeKind::Tuple;
@@ -3677,12 +3983,14 @@ private:
             reportArity(node, "доНуля", 0, values.size(), false);
         }
         inferArguments(values);
+        expectUnsafe(
+            node, say("чтение до нуля через сырой указатель (`доНуля`)", "`доНуля` reads through a raw pointer"));
         CallFact fact;
         fact.kind = CalleeKind::Intrinsic;
         fact.receiver = receiver;
         fact.name = "доНуля";
         noteCall(node, std::move(fact));
-        expectCompatible(receiver->inner, builtinType("н8"), node, SyntaxNodeView());
+        requireCompatible(receiver->inner, builtinType("н8"), node);
         auto text = std::make_shared<Type>();
         text->kind = TypeKind::Slice;
         text->builtin = SENTINEL;
@@ -3965,6 +4273,46 @@ private:
         }
     }
 
+    bool pointerSignature(const FunctionInfo& function)
+    {
+        const TypeContext context{function.module, {}, nullptr, {}};
+        bool pointers = false;
+        const auto note = [&](const SyntaxNodeView& type)
+        {
+            TypePtr resolved = resolveType(type, context);
+            while (resolved && resolved->kind == TypeKind::Optional)
+            {
+                resolved = resolved->inner;
+            }
+            pointers = pointers || (resolved && resolved->kind == TypeKind::Pointer);
+        };
+        if (const SyntaxNodeView list = function.signature.node(ParamList))
+        {
+            for (const SyntaxNodeView& parameter : list.nodes())
+            {
+                if (parameter.kind() == Param && !parameter.nodes().empty())
+                {
+                    note(parameter.nodes().front());
+                }
+            }
+        }
+        bool afterArrow = false;
+        function.signature.forEachChild([&](const SyntaxNodeView& child, const std::optional<SyntaxToken>& token)
+        {
+            if (token)
+            {
+                afterArrow = afterArrow || token->kind == Arrow;
+                return;
+            }
+            if (afterArrow && child.kind() != ParamList)
+            {
+                note(child);
+                afterArrow = false;
+            }
+        });
+        return pointers;
+    }
+
     static bool foreignFunction(const FunctionInfo& function)
     {
         return function.module->kind == ModuleKind::CHeader || function.signature.hasToken(KwExtern);
@@ -4128,6 +4476,19 @@ private:
         if (checkFunctionBounds(function, comptimeParameters, context, sources))
         {
             maybeInstantiate(function, context, comptimeParameters, call);
+        }
+        if (foreignFunction(function) && pointerSignature(function))
+        {
+            expectUnsafe(call,
+                say("вызов C-функции `", "calling the C function `") + function.display
+                    + say("` с указателями", "` with pointers"));
+        }
+        if (instance && !hiddenReceiver && mutatesSelf(function.signature) && call.kind() == CallExpr
+            && call.child(0).kind() == FieldExpr)
+        {
+            expectMutable(call.child(0).child(0),
+                say("метод `", "method `") + function.display
+                    + say("` изменяет получателя (`&изм сам`)", "` mutates the receiver (`&изм сам`)"));
         }
         if (function.requiresRegion && !regionContext && !functions.empty())
         {
@@ -4433,7 +4794,7 @@ private:
         const TypePtr second = valueOf(infer(operand, shift ? unknownType() : anchor));
         if (second && second->kind == TypeKind::Vector && !shift && (isNumeric(first) || literalKind(first)))
         {
-            expectCompatible(first, second->inner, node, SyntaxNodeView());
+            requireCompatible(first, second->inner, node);
             return second;
         }
         if (shift || integerOperator(kind))
@@ -4541,6 +4902,14 @@ private:
         }
     }
 
+    void expectUnsafe(const SyntaxNodeView& node, const std::string& operation)
+    {
+        if (unsafeDepth == 0)
+        {
+            reportNode(601, node, operation + say(" — только в `опасно`", " is allowed only in `опасно`"));
+        }
+    }
+
     TypePtr inferPrefix(const SyntaxNodeView& node, const TypePtr& expected)
     {
         const std::vector<SyntaxNodeView> parts = node.nodes();
@@ -4572,9 +4941,20 @@ private:
             const TypePtr value = infer(operand, expected);
             return negated(value, node);
         }
+        if (node.hasToken(KwUnsafe))
+        {
+            ++unsafeDepth;
+            const TypePtr inner = infer(operand, expected);
+            --unsafeDepth;
+            return inner;
+        }
         if (node.hasToken(Star))
         {
             const TypePtr inner = infer(operand, unknownType());
+            if (inner && inner->kind == TypeKind::Pointer)
+            {
+                expectUnsafe(node, say("разыменование сырого указателя", "dereferencing a raw pointer"));
+            }
             return inner && (inner->kind == TypeKind::Reference || inner->kind == TypeKind::Pointer) ? inner->inner
                                                                                                      : unknownType();
         }
@@ -4702,12 +5082,12 @@ private:
         {
             for (const SyntaxNodeView& bound : parts[1].nodes())
             {
-                expectInteger(infer(bound, builtinType("разм")), bound);
+                expectSize(infer(bound, builtinType("разм")), bound);
             }
         }
         else if (builtinSequence)
         {
-            expectInteger(infer(parts[1], builtinType("разм")), parts[1]);
+            expectSize(infer(parts[1], builtinType("разм")), parts[1]);
         }
         else
         {
@@ -4729,7 +5109,7 @@ private:
             {
                 auto slice = std::make_shared<Type>();
                 slice->kind = TypeKind::Slice;
-                slice->mutableAccess = receiver->mutableAccess;
+                slice->mutableAccess = mutablePlace(parts[0]);
                 slice->inner = receiver->inner;
                 return slice;
             }
@@ -4911,6 +5291,7 @@ private:
         TypePtr scrutinee = unknownType();
         TypePtr result = expected && isKnown(expected) ? expected : unknownType();
         const bool used = !discarded.contains(node.offset());
+        bool mutableScrutinee = false;
         std::vector<std::pair<SyntaxNodeView, TypePtr>> yielded;
         const auto yield = [&](const SyntaxNodeView& value)
         {
@@ -4934,6 +5315,7 @@ private:
             if (part.kind() != MatchArm)
             {
                 scrutinee = infer(part, unknownType());
+                mutableScrutinee = mutablePlace(part);
                 continue;
             }
             scopes.emplace_back();
@@ -4942,7 +5324,7 @@ private:
             {
                 if (index == 0)
                 {
-                    bindPattern(arm[index], scrutinee);
+                    bindPattern(arm[index], scrutinee, mutableScrutinee);
                 }
                 else if (arm[index].kind() == Block)
                 {
@@ -4968,6 +5350,16 @@ private:
             scopes.pop_back();
         }
         checkCoverageOf(node, scrutinee);
+        if (!used)
+        {
+            for (const auto& [value, type] : yielded)
+            {
+                if (value.kind() != MatchExpr)
+                {
+                    expectConsumed(value, type);
+                }
+            }
+        }
         if (!isKnown(result))
         {
             const bool valueless = std::all_of(yielded.begin(), yielded.end(),
@@ -5149,7 +5541,7 @@ private:
                 }
                 if (name && child.hasToken(Colon))
                 {
-                    bind(*name, declared);
+                    bind(*name, declared, child.hasToken(KwMut));
                 }
                 type->arguments.push_back(declared);
                 ++index;
@@ -5401,6 +5793,11 @@ private:
     std::set<std::pair<uint16_t, uint32_t>> reported;
     std::map<std::pair<const SourceModule*, uint32_t>, TypePtr> constantTypes;
     std::set<uint32_t> discarded;
+    std::map<NodeKey, TypePtr> inferredTypes;
+    int unsafeDepth = 0;
+    bool selfMutable = false;
+    bool selfReference = false;
+    bool hiddenReceiver = false;
     std::set<uint32_t> diverging;
     std::map<uint32_t, bool> decisions;
     std::deque<FunctionInfo> traitFunctionStore;
