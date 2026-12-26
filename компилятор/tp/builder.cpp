@@ -92,6 +92,29 @@ bool isUnique(const TypePtr& type)
     return type && type->kind == TypeKind::Named && type->decl->key == UNIQUE_TYPE && type->arguments.size() == 1;
 }
 
+bool valueParameters(const FunctionInfo& function)
+{
+    for (const SyntaxNodeView& list : {function.signature.node(ParamList), function.signature.node(ComptimeParamList)})
+    {
+        if (!list)
+        {
+            continue;
+        }
+        for (const SyntaxNodeView& parameter : list.nodes())
+        {
+            const std::vector<SyntaxNodeView> parts = parameter.nodes();
+            const std::optional<SyntaxToken> bound = parts.empty() ? std::nullopt : parts.back().token(Identifier);
+            const bool type = bound && nameKey(bound->text) == "тип";
+            if (parameter.hasToken(KwComptime) && !type && (parts.empty() || parts.back().kind() == NameExpr) && bound
+                && builtinType(nameKey(bound->text))->kind != TypeKind::Unknown)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool hasComptimeParameters(const FunctionInfo& function)
 {
     if (function.signature.node(ComptimeParamList) || !function.ownerParameters.empty()
@@ -316,12 +339,15 @@ private:
         Function built;
         built.name = instance.name;
         built.module = info.module->name;
+        built.foreignHeader = info.module->kind == ModuleKind::CHeader;
+        built.valueParameters = valueParameters(info);
         built.regionParameter = info.requiresRegion;
         const SyntaxNodeView body = info.item.node(Block);
         built.external = info.builtin || !body;
         built.builtin = info.builtin;
         built.approximate = hasAttribute(info.item, nameKey("Приближённо"));
         built.noBuiltins = hasAttribute(info.item, nameKey("БезВстроенных"));
+        built.suspends = hasAttribute(info.item, nameKey("Приостанавливается"));
         built.symbol = attributeText(info.item, nameKey("Символ"));
         if (const SyntaxNodeView signature = info.item.node(Signature); signature && signature.hasToken(KwExtern))
         {
@@ -1655,7 +1681,7 @@ private:
             given[*target] = true;
             Node item = coerce(expression(values.front()), fields[*target]);
             const TypePtr itemType = item.type;
-            Node field = wrap(Op::Field, itemType, std::move(item), type->decl->fields[*target].display);
+            Node field = wrap(Op::Label, itemType, std::move(item), type->decl->fields[*target].display);
             field.index = static_cast<uint32_t>(*target);
             built.children.push_back(std::move(field));
         }
@@ -2011,7 +2037,7 @@ private:
             const std::vector<SyntaxNodeView> inner = field.nodes();
             Node part = inner.empty() ? bindingPattern(name, false, field) : pattern(inner.front(), element);
             const TypePtr partType = part.type;
-            Node tagged = wrap(Op::Field, partType, std::move(part), normalizedName(name->text));
+            Node tagged = wrap(Op::Label, partType, std::move(part), normalizedName(name->text));
             tagged.index = static_cast<uint32_t>(position);
             built.children.push_back(std::move(tagged));
         }
@@ -2037,7 +2063,7 @@ private:
             const std::vector<SyntaxNodeView> inner = field.nodes();
             Node part = inner.empty() ? bindingPattern(name, false, field) : pattern(inner.front(), types[*position]);
             const TypePtr partType = part.type;
-            Node tagged = wrap(Op::Field, partType, std::move(part), normalizedName(name->text));
+            Node tagged = wrap(Op::Label, partType, std::move(part), normalizedName(name->text));
             tagged.index = static_cast<uint32_t>(*position);
             built.children.push_back(std::move(tagged));
         }
@@ -2367,7 +2393,7 @@ private:
                 }
                 Node part = destructure(values.front(), fields[*position]);
                 const TypePtr partType = part.type;
-                Node tagged = wrap(Op::Field, partType, std::move(part), normalizedName(field->text));
+                Node tagged = wrap(Op::Label, partType, std::move(part), normalizedName(field->text));
                 tagged.index = static_cast<uint32_t>(*position);
                 built.children.push_back(std::move(tagged));
             }

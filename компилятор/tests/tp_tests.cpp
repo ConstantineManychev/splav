@@ -9,6 +9,7 @@
 #include "tests/test.hpp"
 #include "tp/builder.hpp"
 #include "tp/dump.hpp"
+#include "tp/limits.hpp"
 #include "tp/validator.hpp"
 
 #include <algorithm>
@@ -142,6 +143,40 @@ constexpr std::string_view LAYOUT_PROGRAM = R"(подключить ядро.к�
         попытка консоль.печать(описать(Фигура))
         попытка консоль.печать(описать(Вложенная))
     }
+    возврат Успех()
+}
+)";
+
+constexpr std::string_view LIMITED_PROGRAM = R"(подключить ядро.консоль
+подключить ядро.ос
+
+структ Пара
+{
+    а: ц32
+    б: ц32
+}
+
+[Символ("принять")]
+внеш "C" функ принять(пара: Пара)
+
+функ раз() -> ц32
+{
+    возврат 1
+}
+
+функ два() -> ц32
+{
+    _ = консоль.печать("два")
+    возврат 2
+}
+
+функ вход() -> Итог(пусто, ос.ОшибкаВвода)
+{
+    широкое: ц128 = 1
+    _ = широкое
+    опасно принять(Пара{ а: 1, б: 2 })
+    _ = вместе(раз(), раз())
+    _ = вместе(раз(), два())
     возврат Успех()
 }
 )";
@@ -318,4 +353,36 @@ SPLAV_TEST(laysOutLikeReflection, "тп: раскладка типов совп�
     context.expectEqual(printed, expected, "размеры, выравнивания и смещения");
     context.expectEqual(
         static_cast<size_t>(std::count(expected.begin(), expected.end(), '\n')), std::size(LAID_OUT), "все типы");
+}
+
+SPLAV_TEST(reportsUnsupported, "тп: неподдерживаемое бэкендом названо, а корпус json и ecs проходит")
+{
+    const auto program = std::make_shared<Program>(context.root(), context.root() / pathFromUtf8("библиотека"));
+    Module* entry = program->loadSource(std::string(LIMITED_PROGRAM), "проба");
+    context.expect(entry != nullptr && entry->syntax.empty(), "проба разбирается");
+    if (entry == nullptr || !entry->syntax.empty())
+    {
+        return;
+    }
+    std::string messages;
+    for (const tp::Violation& limit : tp::unsupported(tp::build(program, *entry, makeComptimeEvaluator)))
+    {
+        messages += std::to_string(positionAt(entry->source, limit.offset).line) + " " + limit.message + "\n";
+    }
+    context.expectEqual(messages,
+        std::string("26 `ц128` и `н128` пока не поддерживаются\n"
+                    "28 `внеш` со структурой по значению появится на этапе 5\n"
+                    "30 `вместе` с точками приостановки появится с рантаймом (этап 6)\n"),
+        "отказы");
+    for (const std::string_view package : {"json", "ecs"})
+    {
+        const std::filesystem::path file =
+            context.root() / pathFromUtf8("корпус") / pathFromUtf8(package) / pathFromUtf8("вход.спл");
+        std::string refused;
+        for (const tp::Violation& limit : tp::unsupported(typed(context.root(), file)))
+        {
+            refused += limit.function + ": " + limit.message + "\n";
+        }
+        context.expectEqual(refused, std::string(), std::string(package) + ": без отказов");
+    }
 }

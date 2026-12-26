@@ -51,6 +51,7 @@ enum class Op
     Tuple,
     Range,
     Field,
+    Label,
     Element,
     Slice,
     Length,
@@ -194,8 +195,11 @@ struct Function
     bool external = false;
     bool builtin = false;
     bool test = false;
+    bool foreignHeader = false;
+    bool valueParameters = false;
     bool approximate = false;
     bool noBuiltins = false;
+    bool suspends = false;
     std::string foreign;
     std::string symbol;
     std::vector<Local> locals;

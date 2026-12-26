@@ -134,7 +134,7 @@ Node record(const ConstantValue& value, const TypePtr& type, uint32_t offset, Ty
     Node built = node(Op::Struct, type, offset);
     for (size_t index = 0; index < fields.size(); ++index)
     {
-        Node field = node(Op::Field, fields[index], offset, type->decl->fields[index].display);
+        Node field = node(Op::Label, fields[index], offset, type->decl->fields[index].display);
         field.index = static_cast<uint32_t>(index);
         field.children.push_back(materialize(value.items[index], fields[index], offset, typer));
         built.children.push_back(std::move(field));

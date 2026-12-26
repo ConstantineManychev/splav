@@ -186,6 +186,18 @@ private:
         case Op::Try:
             checkTry(node);
             break;
+        case Op::Field:
+            checkField(node);
+            return;
+        case Op::Element:
+            checkElement(node);
+            return;
+        case Op::Length:
+            checkLength(node);
+            return;
+        case Op::Slice:
+            checkSlice(node);
+            return;
         case Op::Static:
             checkStatic(node);
             return;
@@ -283,7 +295,7 @@ private:
         }
         for (const Node& field : node.children)
         {
-            if (field.op == Op::Field && field.index < entry->fields.size())
+            if (field.op == Op::Label && field.index < entry->fields.size())
             {
                 expect(field, entry->fields[field.index].type, "поле литерала");
             }
@@ -365,6 +377,77 @@ private:
         for (size_t index = 0; index < function->arguments.size() && index + 1 < node.children.size(); ++index)
         {
             expect(node.children[index + 1], function->arguments[index], "аргумент");
+        }
+    }
+
+    static bool sequence(const TypePtr& type)
+    {
+        return type
+            && (type->kind == TypeKind::Array || type->kind == TypeKind::Slice || type->kind == TypeKind::Vector);
+    }
+
+    void checkField(const Node& node)
+    {
+        if (node.children.size() != 1)
+        {
+            report(node, "обращение к полю без объекта");
+            return;
+        }
+        const TypePtr object = node.children.front().type;
+        if (object && object->kind == TypeKind::Tuple && node.index < object->arguments.size())
+        {
+            expect(node, object->arguments[node.index], "поле кортежа");
+            return;
+        }
+        if (object && object->kind == TypeKind::Vector)
+        {
+            expect(node, object->inner, "компонент вектора");
+            return;
+        }
+        const TypeEntry* entry = object ? entryOf(object) : nullptr;
+        if (entry == nullptr || node.index >= entry->fields.size())
+        {
+            report(node, "нет поля у `" + typeName(object) + "`");
+            return;
+        }
+        expect(node, entry->fields[node.index].type, "поле");
+    }
+
+    void checkElement(const Node& node)
+    {
+        if (node.children.size() != 2 || !sequence(node.children.front().type))
+        {
+            report(node, "индексация не массива и не среза");
+            return;
+        }
+        expect(node, node.children.front().type->inner, "элемент");
+        expect(node.children.back(), builtinType("разм"), "индекс");
+    }
+
+    void checkLength(const Node& node)
+    {
+        if (node.children.size() != 1 || !sequence(node.children.front().type))
+        {
+            report(node, "длина не массива и не среза");
+            return;
+        }
+        expect(node, builtinType("разм"), "длина");
+    }
+
+    void checkSlice(const Node& node)
+    {
+        if (node.children.empty() || !sequence(node.children.front().type) || node.type->kind != TypeKind::Slice)
+        {
+            report(node, "срез не массива и не среза");
+            return;
+        }
+        if (!sameType(node.type->inner, node.children.front().type->inner))
+        {
+            report(node, "элементы среза другого типа");
+        }
+        for (size_t index = 1; index < node.children.size(); ++index)
+        {
+            expect(node.children[index], builtinType("разм"), "граница среза");
         }
     }
 
