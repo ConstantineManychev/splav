@@ -7,9 +7,10 @@ splav_add_executable(splav_tests
     support_tests.cpp
     syntax_tests.cpp
     test.cpp
+    tp_tests.cpp
     unicode_tests.cpp
 )
-target_link_libraries(splav_tests PRIVATE splav_support splav_unicode splav_syntax splav_sema splav_interp splav_format)
+target_link_libraries(splav_tests PRIVATE splav_support splav_unicode splav_syntax splav_sema splav_interp splav_format splav_tp)
 
 add_test(NAME юнит COMMAND splav_tests "--корень=${PROJECT_SOURCE_DIR}")
 

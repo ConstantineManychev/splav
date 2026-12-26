@@ -2,6 +2,7 @@
 
 #include "sema/coverage.hpp"
 #include "sema/declarations.hpp"
+#include "sema/facts.hpp"
 #include "sema/naming.hpp"
 #include "sema/syntax_view.hpp"
 #include "sema/types.hpp"
@@ -32,6 +33,7 @@ constexpr std::string_view DYN_MARK = "дин";
 struct LocalInfo
 {
     TypePtr type;
+    uint32_t declared = 0;
 };
 
 struct TypeContext
@@ -70,10 +72,88 @@ struct Instantiations
 class Checker
 {
 public:
-    Checker(Program& owner, SourceModule& checked, Language chosen, Instantiations* sharedInstances = nullptr)
-        : program(owner), module(checked), language(chosen), declarations(owner, checked),
+    Checker(Program& owner, SourceModule& checked, Language chosen, Instantiations* sharedInstances = nullptr,
+        std::shared_ptr<Declarations> existing = nullptr)
+        : program(owner), module(checked), language(chosen),
+          sharedDeclarations(existing ? std::move(existing) : std::make_shared<Declarations>(owner, checked)),
+          declarations(*sharedDeclarations),
           instantiations(sharedInstances != nullptr ? sharedInstances : &ownInstantiations)
     {
+    }
+
+    const Declarations& collected() const
+    {
+        return declarations;
+    }
+
+    std::shared_ptr<Declarations> shareDeclarations() const
+    {
+        return sharedDeclarations;
+    }
+
+    Facts record(const FunctionInfo& function, const std::map<std::string, TypePtr>& bindings)
+    {
+        Facts found;
+        captureCheck(function, bindings.empty() ? nullptr : &bindings, &found);
+        return found;
+    }
+
+    Facts recordConstant(const SyntaxNodeView& constant)
+    {
+        Facts found;
+        std::vector<SyntaxNodeView> parts;
+        for (const SyntaxNodeView& child : constant.nodes())
+        {
+            if (child.kind() != Attribute)
+            {
+                parts.push_back(child);
+            }
+        }
+        if (parts.empty())
+        {
+            return found;
+        }
+        typeContext = TypeContext{&module, {}, nullptr};
+        const TypePtr declared =
+            constant.hasToken(Colon) && parts.size() >= 2 ? resolveType(parts.front(), typeContext) : nullptr;
+        if (!declared && resolveType(parts.back(), typeContext)->kind != TypeKind::Unknown
+            && parts.back().kind() != Literal)
+        {
+            return found;
+        }
+        facts = &found;
+        scopes.assign(1, {});
+        const TypePtr value = infer(parts.back(), declared ? declared : unknownType());
+        if (declared)
+        {
+            expectCompatible(value, declared, parts.back(), parts.front());
+        }
+        found.result = declared ? declared : settled(value);
+        facts = nullptr;
+        reports.clear();
+        reported.clear();
+        return found;
+    }
+
+    std::vector<TypePtr> fieldTypes(const TypePtr& named)
+    {
+        std::vector<TypePtr> result;
+        const TypeContext context = contextFor(named);
+        for (const FieldDecl& field : named->decl->fields)
+        {
+            result.push_back(resolveType(field.type, context));
+        }
+        return result;
+    }
+
+    std::vector<std::vector<TypePtr>> variantTypes(const TypePtr& named)
+    {
+        std::vector<std::vector<TypePtr>> result;
+        for (const VariantDecl& variant : named->decl->variants)
+        {
+            result.push_back(variantPayload(named, variant.key));
+        }
+        return result;
     }
 
     void attach(const EvaluatorFactory& evaluators)
@@ -207,7 +287,7 @@ private:
             type->inner = parts.empty() ? unknownType() : resolveType(parts.back(), context);
             if (node.kind() == ArrayType && parts.size() >= 2)
             {
-                type->builtin = text(parts.front());
+                type->builtin = lengthText(parts.front(), context);
             }
             return type;
         }
@@ -250,6 +330,33 @@ private:
         }
         default:
             return unknownType();
+        }
+    }
+
+    std::string lengthText(const SyntaxNodeView& node, const TypeContext& context) const
+    {
+        const SourceModule& owner = context.module != nullptr ? *context.module : module;
+        return firstLine(owner.source, node.offset(), node.end());
+    }
+
+    static bool typeExpression(const SyntaxNodeView& node)
+    {
+        switch (node.kind())
+        {
+        case CallExpr:
+        case NameExpr:
+        case FieldExpr:
+        case OptionalType:
+        case PointerType:
+        case SliceType:
+        case ArrayType:
+        case SentinelType:
+        case DynType:
+            return true;
+        case FunctionExpr:
+            return !node.node(Block) && !node.hasToken(FatArrow);
+        default:
+            return false;
         }
     }
 
@@ -301,8 +408,7 @@ private:
                 initializer = part;
             }
         }
-        const bool typeLike = initializer
-            && (initializer.kind() == CallExpr || initializer.kind() == NameExpr || initializer.kind() == FieldExpr);
+        const bool typeLike = initializer && typeExpression(initializer);
         const TypePtr type =
             typeLike ? resolveType(initializer, TypeContext{context.module, {}, nullptr}) : unknownType();
         aliasesInProgress.erase(key);
@@ -446,7 +552,7 @@ private:
                 const std::vector<SyntaxNodeView> values =
                     arguments ? arguments.nodes() : std::vector<SyntaxNodeView>();
                 vector->inner = values.empty() ? unknownType() : resolveType(values.front(), context);
-                vector->builtin = values.size() > 1 ? text(values[1]) : "_";
+                vector->builtin = values.size() > 1 ? lengthText(values[1], context) : "_";
                 return vector;
             }
             const Entry* entry = name ? declarations.lookup(context.module, nameKey(name->text)) : nullptr;
@@ -850,6 +956,7 @@ private:
         bool known = true;
         bool checkResult = false;
         SyntaxNodeView resultNode;
+        TypePtr returned = nullptr;
     };
 
     void checkFunction(const SyntaxNodeView& item, const TypeDecl* implTarget)
@@ -933,6 +1040,11 @@ private:
             function.result = builtinType("пусто");
         }
         typeContext = context;
+        if (facts != nullptr && functions.empty())
+        {
+            facts->self = context.selfType;
+            facts->result = function.result;
+        }
         functions.push_back(function);
         if (body)
         {
@@ -1020,8 +1132,8 @@ private:
         auto [found, inserted] = nested.try_emplace(owner, nullptr);
         if (inserted)
         {
-            found->second =
-                std::make_unique<Checker>(program, static_cast<SourceModule&>(*owner), language, instantiations);
+            found->second = std::make_unique<Checker>(
+                program, static_cast<SourceModule&>(*owner), language, instantiations, sharedDeclarations);
             found->second->attach(factory);
         }
         return found->second.get();
@@ -1164,8 +1276,11 @@ private:
         return keys;
     }
 
-    std::vector<Report> captureCheck(const FunctionInfo& function, const std::map<std::string, TypePtr>* bindings)
+    std::vector<Report> captureCheck(
+        const FunctionInfo& function, const std::map<std::string, TypePtr>* bindings, Facts* target = nullptr)
     {
+        Facts* savedFacts = facts;
+        facts = target;
         std::vector<Report> savedReports;
         std::swap(savedReports, reports);
         std::set<std::pair<uint16_t, uint32_t>> savedReported;
@@ -1196,6 +1311,7 @@ private:
         std::swap(savedScopes, scopes);
         std::swap(savedReported, reported);
         reports = std::move(savedReports);
+        facts = savedFacts;
         return captured;
     }
 
@@ -1220,14 +1336,14 @@ private:
             {
                 const TypePtr type = boundOrParameter(*name);
                 context.substitution[nameKey(name->text)] = type;
-                scopes.back()[nameKey(name->text)] = LocalInfo{makeMeta(type)};
+                scopes.back()[nameKey(name->text)] = LocalInfo{makeMeta(type), name->offset};
                 recordBound(parameter, type, context);
                 continue;
             }
             const std::vector<SyntaxNodeView> parts = parameter.nodes();
             const TypePtr type =
                 parameter.hasToken(Ellipsis) || parts.empty() ? unknownType() : resolveType(parts.front(), context);
-            scopes.back()[nameKey(name->text)] = LocalInfo{type};
+            bind(*name, type);
         }
         (void)selfType;
     }
@@ -1272,7 +1388,44 @@ private:
 
     void bind(const SyntaxToken& name, const TypePtr& type)
     {
-        scopes.back()[nameKey(name.text)] = LocalInfo{type};
+        scopes.back()[nameKey(name.text)] = LocalInfo{type, name.offset};
+        if (facts != nullptr)
+        {
+            facts->locals[name.offset] = refined(type);
+        }
+    }
+
+    void noteName(const SyntaxNodeView& node, NameFact fact)
+    {
+        if (facts != nullptr)
+        {
+            facts->names[nodeKey(node)] = std::move(fact);
+        }
+    }
+
+    void noteCall(const SyntaxNodeView& node, CallFact fact)
+    {
+        if (facts != nullptr)
+        {
+            facts->calls[nodeKey(node)] = std::move(fact);
+        }
+    }
+
+    void noteExpected(const SyntaxNodeView& node, const TypePtr& expected)
+    {
+        if (facts != nullptr && node && isKnown(refined(expected)))
+        {
+            facts->expected[nodeKey(node)] = refined(expected);
+        }
+    }
+
+    void noteVariant(const SyntaxNodeView& node, const TypePtr& type, const std::string& variant)
+    {
+        CallFact fact;
+        fact.kind = CalleeKind::Variant;
+        fact.result = type;
+        fact.name = variant;
+        noteCall(node, std::move(fact));
     }
 
     const LocalInfo* local(const std::string& key) const
@@ -1579,6 +1732,11 @@ private:
             const std::string key = nameKey(target.token(Identifier)->text);
             if (const LocalInfo* existing = local(key))
             {
+                noteName(target, NameFact{NameKind::Local, existing->declared, nullptr, nullptr, {}, {}, {}});
+                if (facts != nullptr)
+                {
+                    facts->types[nodeKey(target)] = refined(existing->type);
+                }
                 const TypePtr type = existing->type;
                 if (plain)
                 {
@@ -1662,6 +1820,10 @@ private:
 
     void destructure(const SyntaxNodeView& target, const TypePtr& value)
     {
+        if (facts != nullptr)
+        {
+            facts->patterns[nodeKey(target)] = refined(value);
+        }
         switch (target.kind())
         {
         case NameExpr:
@@ -1669,6 +1831,7 @@ private:
             {
                 if (const LocalInfo* existing = local(nameKey(name->text)))
                 {
+                    noteName(target, NameFact{NameKind::Local, existing->declared, nullptr, nullptr, {}, {}, {}});
                     expectCompatible(value, existing->type, target, SyntaxNodeView());
                 }
                 else
@@ -1842,6 +2005,10 @@ private:
             return;
         }
         const TypePtr value = infer(parts.front(), function.result);
+        if (!isKnown(function.result) && !functions.back().returned && isKnown(value) && value->kind != TypeKind::Never)
+        {
+            functions.back().returned = settled(value);
+        }
         expectCompatible(value, function.result, parts.front(), function.resultNode, note);
     }
 
@@ -2033,8 +2200,26 @@ private:
         }
     }
 
+    void requireCompatible(const TypePtr& actual, const TypePtr& expected, const SyntaxNodeView& node)
+    {
+        if (!compatible(actual, expected))
+        {
+            reportMismatch(actual, expected, node, SyntaxNodeView(), {});
+        }
+    }
+
     void expectCompatible(const TypePtr& actual, const TypePtr& expected, const SyntaxNodeView& node,
         const SyntaxNodeView& declaredAt, std::string noteText = {})
+    {
+        noteExpected(node, expected);
+        if (!compatible(actual, expected))
+        {
+            reportMismatch(actual, expected, node, declaredAt, std::move(noteText));
+        }
+    }
+
+    void reportMismatch(const TypePtr& actual, const TypePtr& expected, const SyntaxNodeView& node,
+        const SyntaxNodeView& declaredAt, std::string noteText)
     {
         if (compatible(actual, expected))
         {
@@ -2113,6 +2298,10 @@ private:
         if (const std::optional<bool> decided = comptimeDecision(statement))
         {
             decisions[statement.offset()] = *decided;
+            if (facts != nullptr)
+            {
+                facts->decisions[nodeKey(statement)] = *decided;
+            }
             expectCondition(statement.child(0));
             const SyntaxNodeView chosen = *decided ? statement.child(1) : statement.child(2);
             if (chosen && chosen.kind() == IfStmt)
@@ -2265,7 +2454,9 @@ private:
         {
             if (const FunctionInfo* next = inherentMethod(iterated, "след"))
             {
+                const std::optional<CallFact> own = takeCall(node);
                 const TypePtr result = callFunction(*next, node, {}, iterated, true, unknownType());
+                noteIteration(node, own);
                 return result && result->kind == TypeKind::Optional ? result->inner : unknownType();
             }
             const FunctionInfo* iterator = inherentMethod(iterated, "итер");
@@ -2273,7 +2464,9 @@ private:
             {
                 break;
             }
+            const std::optional<CallFact> own = takeCall(node);
             iterated = stripReferences(callFunction(*iterator, node, {}, iterated, true, unknownType()));
+            noteIteration(node, own);
             if (!iterated || iterated->kind != TypeKind::Named)
             {
                 return unknownType();
@@ -2281,6 +2474,28 @@ private:
         }
         reportNotIterable(iterated, node);
         return unknownType();
+    }
+
+    std::optional<CallFact> takeCall(const SyntaxNodeView& node)
+    {
+        if (facts == nullptr)
+        {
+            return std::nullopt;
+        }
+        auto found = facts->calls.extract(nodeKey(node));
+        return found ? std::optional<CallFact>(std::move(found.mapped())) : std::nullopt;
+    }
+
+    void noteIteration(const SyntaxNodeView& source, const std::optional<CallFact>& own)
+    {
+        if (const std::optional<CallFact> step = takeCall(source))
+        {
+            facts->iterations[nodeKey(source)].push_back(*step);
+        }
+        if (own)
+        {
+            noteCall(source, *own);
+        }
     }
 
     void reportNotIterable(const TypePtr& type, const SyntaxNodeView& node)
@@ -2317,6 +2532,10 @@ private:
 
     void bindPattern(const SyntaxNodeView& pattern, const TypePtr& type)
     {
+        if (facts != nullptr)
+        {
+            facts->patterns[nodeKey(pattern)] = refined(type);
+        }
         switch (pattern.kind())
         {
         case PathPattern:
@@ -2351,15 +2570,18 @@ private:
                 size_t index = 0;
                 for (const SyntaxNodeView& argument : part.nodes())
                 {
-                    const TypePtr element = index < payload.size() ? payload[index] : unknownType();
+                    const std::optional<SyntaxToken> label = argument.token(Identifier);
+                    const TypePtr element = argument.kind() == PatternField ? labelledType(stripped, variant, label)
+                        : index < payload.size()                            ? payload[index]
+                                                                            : unknownType();
                     ++index;
                     for (const SyntaxNodeView& inner : argument.nodes())
                     {
                         bindPattern(inner, element);
                     }
-                    if (argument.kind() == PatternField && argument.nodes().empty() && argument.token(Identifier))
+                    if (argument.kind() == PatternField && argument.nodes().empty() && label)
                     {
-                        bind(*argument.token(Identifier), unknownType());
+                        bind(*label, settled(element));
                     }
                 }
             }
@@ -2373,6 +2595,14 @@ private:
             return;
         case TuplePattern:
         {
+            if (!pattern.hasToken(Comma))
+            {
+                for (const SyntaxNodeView& element : pattern.nodes())
+                {
+                    bindPattern(element, type);
+                }
+                return;
+            }
             const TypePtr stripped = stripReferences(type);
             size_t index = 0;
             for (const SyntaxNodeView& element : pattern.nodes())
@@ -2392,6 +2622,29 @@ private:
         default:
             return;
         }
+    }
+
+    TypePtr labelledType(const TypePtr& owner, const std::string& variant, const std::optional<SyntaxToken>& label)
+    {
+        if (!owner || owner->kind != TypeKind::Named || !label)
+        {
+            return unknownType();
+        }
+        const std::string key = nameKey(label->text);
+        if (owner->decl->kind == DeclKind::Enum)
+        {
+            for (const VariantDecl& declared : owner->decl->variants)
+            {
+                const auto found = std::find(declared.labels.begin(), declared.labels.end(), key);
+                if (declared.key == variant && found != declared.labels.end())
+                {
+                    return variantPayload(owner, variant)[static_cast<size_t>(found - declared.labels.begin())];
+                }
+            }
+            return unknownType();
+        }
+        const TypePtr field = structField(owner, key);
+        return field ? field : unknownType();
     }
 
     std::vector<TypePtr> variantPayload(const TypePtr& enumType, const std::string& variant)
@@ -2545,10 +2798,33 @@ private:
 
     Denoted denote(const SyntaxNodeView& node)
     {
+        const Denoted denoted = denoteExpression(node);
+        if (facts != nullptr && denoted.kind == Denotes::Value && denoted.type)
+        {
+            facts->types[nodeKey(node)] = refined(denoted.type);
+        }
+        if (denoted.kind == Denotes::Module)
+        {
+            noteName(node, NameFact{NameKind::Module, 0, nullptr, denoted.module, {}, {}, {}});
+        }
+        else if (denoted.kind == Denotes::Type)
+        {
+            noteName(node, NameFact{NameKind::Type, 0, nullptr, nullptr, {}, denoted.type, {}});
+        }
+        else if (denoted.kind == Denotes::Function && denoted.function != nullptr)
+        {
+            noteName(node, NameFact{NameKind::Function, 0, denoted.function, nullptr, {}, denoted.type, {}});
+        }
+        return denoted;
+    }
+
+    Denoted denoteExpression(const SyntaxNodeView& node)
+    {
         if (node.kind() == NameExpr)
         {
             if (node.hasToken(KwSelf))
             {
+                noteName(node, NameFact{NameKind::Self, 0, nullptr, nullptr, {}, {}, {}});
                 return Denoted{Denotes::Value, selfValueType(node), nullptr, nullptr};
             }
             if (node.hasToken(KwSelfType))
@@ -2568,6 +2844,7 @@ private:
                 {
                     return Denoted{Denotes::Type, found->type->inner, nullptr, nullptr};
                 }
+                noteName(node, NameFact{NameKind::Local, found->declared, nullptr, nullptr, {}, {}, {}});
                 return Denoted{Denotes::Value, found->type, nullptr, nullptr};
             }
             if (const Entry* entry = declarations.lookup(&module, key))
@@ -2585,6 +2862,7 @@ private:
                 case EntryKind::Header:
                     return Denoted{Denotes::Header, unknownType(), nullptr, nullptr};
                 case EntryKind::Const:
+                    noteName(node, NameFact{NameKind::Constant, 0, nullptr, &module, entry->constant, {}, key});
                     return Denoted{Denotes::Value, constType(entry->constant, &module), nullptr, nullptr};
                 }
             }
@@ -2621,6 +2899,7 @@ private:
                 case EntryKind::Function:
                     return Denoted{Denotes::Function, unknownType(), nullptr, entry->function};
                 case EntryKind::Const:
+                    noteName(node, NameFact{NameKind::Constant, 0, nullptr, receiver.module, entry->constant, {}, key});
                     return Denoted{Denotes::Value, constType(entry->constant, receiver.module), nullptr, nullptr};
                 default:
                     return Denoted{Denotes::Value, unknownType(), nullptr, nullptr};
@@ -2635,6 +2914,7 @@ private:
                     {
                         if (variant.key == key)
                         {
+                            noteName(node, NameFact{NameKind::Variant, 0, nullptr, nullptr, {}, owner, key});
                             return Denoted{Denotes::Value, owner, nullptr, nullptr};
                         }
                     }
@@ -2743,6 +3023,10 @@ private:
     TypePtr infer(const SyntaxNodeView& node, const TypePtr& expected)
     {
         TypePtr type = inferExpression(node, expected);
+        if (facts != nullptr && type)
+        {
+            facts->types[nodeKey(node)] = refined(type);
+        }
         if (type && type->kind == TypeKind::Never)
         {
             diverging.insert(node.offset());
@@ -2930,7 +3214,7 @@ private:
         }
         for (size_t index = 0; index < types.size(); ++index)
         {
-            expectCompatible(types[index], resultOf(success, failure), branches[index], SyntaxNodeView());
+            requireCompatible(types[index], resultOf(success, failure), branches[index]);
         }
         return resultOf(success, failure);
     }
@@ -2955,7 +3239,7 @@ private:
         }
         for (size_t index = 0; fallible && index < types.size(); ++index)
         {
-            expectCompatible(types[index]->arguments[1], failure, branches[index], SyntaxNodeView());
+            requireCompatible(types[index]->arguments[1], failure, branches[index]);
         }
         TypePtr joined = builtinType("пусто");
         if (values.size() == 1)
@@ -3124,6 +3408,7 @@ private:
             const TypePtr stripped = expected;
             if (stripped && stripped->kind == TypeKind::Optional && key == "Ничего")
             {
+                noteName(node, NameFact{NameKind::Variant, 0, nullptr, nullptr, {}, expected, key});
                 return expected;
             }
             if (stripped && stripped->kind == TypeKind::Named && stripped->decl->kind == DeclKind::Enum)
@@ -3132,6 +3417,7 @@ private:
                 {
                     if (variant.key == key)
                     {
+                        noteName(node, NameFact{NameKind::Variant, 0, nullptr, nullptr, {}, expected, key});
                         return expected;
                     }
                 }
@@ -3279,6 +3565,7 @@ private:
                     && target.type->decl->kind == DeclKind::Enum)
                 {
                     checkPayload(target.type, nameKey(member->text), values, node);
+                    noteVariant(node, target.type, nameKey(member->text));
                     return target.type;
                 }
             }
@@ -3324,6 +3611,14 @@ private:
             return std::nullopt;
         }
         const std::string key = nameKey(member.text);
+        if (key == "перечислить" || key == "указатель" || key == "разделить")
+        {
+            CallFact fact;
+            fact.kind = CalleeKind::Intrinsic;
+            fact.receiver = receiver;
+            fact.name = key;
+            noteCall(node, std::move(fact));
+        }
         if (key == "перечислить")
         {
             if (!values.empty())
@@ -3382,6 +3677,11 @@ private:
             reportArity(node, "доНуля", 0, values.size(), false);
         }
         inferArguments(values);
+        CallFact fact;
+        fact.kind = CalleeKind::Intrinsic;
+        fact.receiver = receiver;
+        fact.name = "доНуля";
+        noteCall(node, std::move(fact));
         expectCompatible(receiver->inner, builtinType("н8"), node, SyntaxNodeView());
         auto text = std::make_shared<Type>();
         text->kind = TypeKind::Slice;
@@ -3420,6 +3720,11 @@ private:
         {
             reportArity(node, text(node.child(0)), function->arguments.size(), values.size(), function->variadic);
         }
+        CallFact fact;
+        fact.kind = CalleeKind::Value;
+        fact.receiver = function;
+        fact.result = function->inner;
+        noteCall(node, std::move(fact));
         for (size_t index = 0; index < values.size(); ++index)
         {
             const TypePtr declared = index < function->arguments.size() ? function->arguments[index] : unknownType();
@@ -3485,7 +3790,10 @@ private:
                     say("у варианта `Есть` полей нагрузки: 1, а значений: ", "variant `Есть` has 1 payload field, but ")
                         + std::to_string(values.size()) + say("", " value(s) were given"));
             }
-            return expected && expected->kind == TypeKind::Optional ? expected : optionalOf(settled(value));
+            const TypePtr wrapped =
+                expected && expected->kind == TypeKind::Optional ? expected : optionalOf(settled(value));
+            noteVariant(node, wrapped, key);
+            return wrapped;
         }
         if (expected && expected->kind == TypeKind::Named && expected->decl->kind == DeclKind::Enum)
         {
@@ -3496,6 +3804,7 @@ private:
                     continue;
                 }
                 checkPayload(expected, key, values, node);
+                noteVariant(node, expected, key);
                 return expected;
             }
         }
@@ -3734,6 +4043,8 @@ private:
                 {
                     context.substitution[key] = resolveType(values[valueIndex], typeContext);
                     sources[key] = values[valueIndex];
+                    noteName(values[valueIndex],
+                        NameFact{NameKind::Type, 0, nullptr, nullptr, {}, context.substitution[key], {}});
                     ++valueIndex;
                 }
                 else
@@ -3768,7 +4079,11 @@ private:
             else
             {
                 const TypePtr actual = infer(values[valueIndex], declared);
-                if (!foreignFunction(function) || !weakensToC(actual, declared))
+                if (foreignFunction(function) && weakensToC(actual, declared))
+                {
+                    noteExpected(values[valueIndex], declared);
+                }
+                else
                 {
                     expectCompatible(actual, declared, values[valueIndex], SyntaxNodeView());
                 }
@@ -3778,6 +4093,14 @@ private:
         for (; valueIndex < values.size(); ++valueIndex)
         {
             infer(values[valueIndex], unknownType());
+        }
+        for (const UnifiedArgument& argument : unified)
+        {
+            if (literalKind(argument.actual))
+            {
+                unify(resolveType(argument.declared, context), settled(argument.actual), placeholderKeys,
+                    context.substitution, sources, argument.value);
+            }
         }
         for (const auto& [placeholder, key] : placeholderKeys)
         {
@@ -3834,7 +4157,45 @@ private:
                 afterArrow = false;
             }
         });
+        noteFunctionCall(function, call, context, comptimeParameters, receiver, result);
         return result;
+    }
+
+    void noteFunctionCall(const FunctionInfo& function, const SyntaxNodeView& call, const TypeContext& context,
+        const std::vector<std::pair<std::string, SyntaxNodeView>>& comptimeParameters, const TypePtr& receiver,
+        const TypePtr& result)
+    {
+        if (facts == nullptr)
+        {
+            return;
+        }
+        CallFact fact;
+        fact.function = &function;
+        fact.receiver = receiver;
+        fact.result = result;
+        if (function.signature.kind() == Signature && function.item.kind() == Signature)
+        {
+            const bool dynamic = receiver && receiver->kind == TypeKind::Named && receiver->builtin == DYN_MARK;
+            fact.kind = dynamic ? CalleeKind::Dynamic : CalleeKind::Derived;
+            fact.name = function.key;
+        }
+        std::vector<std::string> keys = function.ownerParameters;
+        for (const auto& [key, parameter] : comptimeParameters)
+        {
+            if (typeParameter(parameter, function.module))
+            {
+                keys.push_back(key);
+            }
+        }
+        for (const std::string& key : keys)
+        {
+            const auto found = context.substitution.find(key);
+            if (found != context.substitution.end())
+            {
+                fact.bindings.emplace_back(key, refined(found->second));
+            }
+        }
+        facts->calls[nodeKey(call)] = std::move(fact);
     }
 
     static std::string_view operatorMethod(SyntaxKind kind)
@@ -3969,6 +4330,18 @@ private:
         }
     }
 
+    void noteOperator(const SyntaxNodeView& node, const SyntaxNodeView& operand)
+    {
+        if (facts == nullptr)
+        {
+            return;
+        }
+        if (auto found = facts->calls.extract(nodeKey(node)))
+        {
+            facts->operators[nodeKey(operand)] = std::move(found.mapped());
+        }
+    }
+
     std::optional<TypePtr> applyOperator(
         const TypePtr& left, SyntaxKind kind, const SyntaxNodeView& operand, const SyntaxNodeView& node)
     {
@@ -3983,13 +4356,17 @@ private:
         {
             if (const FunctionInfo* method = declarations.method(receiver->decl, "", key))
             {
-                return callFunction(*method, node, {operand}, receiver, true, unknownType());
+                const TypePtr result = callFunction(*method, node, {operand}, receiver, true, unknownType());
+                noteOperator(node, operand);
+                return result;
             }
         }
         if (const std::optional<TraitMethod> viaTrait = traitMethod(receiver, key))
         {
-            return callFunction(
+            const TypePtr result = callFunction(
                 *viaTrait->function, node, {operand}, receiver, true, unknownType(), viaTrait->substitution);
+            noteOperator(node, operand);
+            return result;
         }
         if (rigidParameter(receiver))
         {
@@ -4037,7 +4414,7 @@ private:
         const TypePtr first = valueOf(left);
         if (kind == PlusQuestion || kind == MinusQuestion || kind == StarQuestion)
         {
-            return checkedArithmetic(first, kind, operand, hint);
+            return checkedArithmetic(first, operand, hint);
         }
         if (first && first->kind == TypeKind::Vector)
         {
@@ -4087,13 +4464,12 @@ private:
                 || (first->kind == TypeKind::LiteralFloat && second->kind == TypeKind::Integer));
     }
 
-    TypePtr checkedArithmetic(const TypePtr& first, SyntaxKind kind, const SyntaxNodeView& operand, const TypePtr& hint)
+    TypePtr checkedArithmetic(const TypePtr& first, const SyntaxNodeView& operand, const TypePtr& hint)
     {
         const auto unwrapped = [&](const TypePtr& type)
         { return type && type->kind == TypeKind::Optional ? valueOf(type->inner) : type; };
         const TypePtr left = unwrapped(first);
         const TypePtr right = unwrapped(valueOf(infer(operand, isNumeric(left) ? left : hint)));
-        (void)kind;
         expectInteger(left, operand);
         expectInteger(right, operand);
         if (isNumeric(left) && isNumeric(right) && left->builtin != right->builtin)
@@ -4187,6 +4563,10 @@ private:
             if (operand.kind() == Literal && operand.token(Integer) && expected && expected->kind == TypeKind::Integer)
             {
                 checkLiteralRange(*operand.token(Integer), expected, true);
+                if (facts != nullptr)
+                {
+                    facts->types[nodeKey(operand)] = expected;
+                }
                 return expected;
             }
             const TypePtr value = infer(operand, expected);
@@ -4622,6 +5002,10 @@ private:
             checkCoverage(arms, scrutinee, [this](const TypePtr& type) { return patternConstructors(type); });
         if (coverage.missing)
         {
+            if (facts != nullptr)
+            {
+                facts->partialMatches.insert(nodeKey(node));
+            }
             const std::optional<SyntaxToken> keyword = node.token(KwMatch);
             report(301, keyword->offset, static_cast<uint32_t>(keyword->text.size()),
                 say("`выбор` перебирает не все значения: нет ветви для `",
@@ -4711,6 +5095,19 @@ private:
         }
     }
 
+    void checkClosureCompletion(const SyntaxNodeView& node, const TypePtr& result, const SyntaxNodeView& body)
+    {
+        const std::optional<SyntaxToken> keyword = node.token(KwFn);
+        if (!keyword || !concrete(result) || result->kind == TypeKind::Void || !completes(body))
+        {
+            return;
+        }
+        report(328, keyword->offset, static_cast<uint32_t>(keyword->text.size()),
+            say("замыкание не на всех путях возвращает `", "the closure does not return `") + show(result)
+                + say("`: выполнение доходит до конца тела без `возврат`",
+                    "` on every path: execution reaches the end of the body without `возврат`"));
+    }
+
     TypePtr inferClosure(const SyntaxNodeView& node, const TypePtr& expected)
     {
         const TypePtr wanted = stripReferences(expected);
@@ -4776,6 +5173,15 @@ private:
             if (body.kind() == Block)
             {
                 checkBlock(body);
+                if (closure.checkResult)
+                {
+                    checkClosureCompletion(node, closure.result, body);
+                }
+                else
+                {
+                    const TypePtr returned = functions.back().returned;
+                    result = returned ? returned : builtinType(completes(body) ? "пусто" : "никогда");
+                }
                 continue;
             }
             const TypePtr value = infer(body, closure.result);
@@ -4972,7 +5378,9 @@ private:
     Program& program;
     SourceModule& module;
     Language language;
-    Declarations declarations;
+    std::shared_ptr<Declarations> sharedDeclarations;
+    Declarations& declarations;
+    Facts* facts = nullptr;
     std::vector<Report> reports;
     std::vector<std::map<std::string, LocalInfo>> scopes;
     std::deque<FunctionScope> functions;
@@ -4999,6 +5407,64 @@ private:
     std::map<uint32_t, const FunctionInfo*> traitFunctions;
 };
 
+}
+
+struct Typer::State
+{
+    State(Program& owner, SourceModule& entry, const EvaluatorFactory& chosen)
+        : program(owner), factory(chosen), root(owner, entry, Language::Russian)
+    {
+        root.attach(chosen);
+    }
+
+    Checker& checkerFor(SourceModule* owner)
+    {
+        auto [found, inserted] = checkers.try_emplace(owner, nullptr);
+        if (inserted)
+        {
+            found->second =
+                std::make_unique<Checker>(program, *owner, Language::Russian, nullptr, root.shareDeclarations());
+            found->second->attach(factory);
+        }
+        return *found->second;
+    }
+
+    Program& program;
+    EvaluatorFactory factory;
+    Checker root;
+    std::map<SourceModule*, std::unique_ptr<Checker>> checkers;
+};
+
+Typer::Typer(Program& program, SourceModule& entry, const EvaluatorFactory& evaluators)
+    : state(std::make_unique<State>(program, entry, evaluators))
+{
+}
+
+Typer::~Typer() = default;
+
+const Declarations& Typer::declarations() const
+{
+    return state->root.collected();
+}
+
+Facts Typer::function(const FunctionInfo& function, const std::map<std::string, TypePtr>& bindings)
+{
+    return state->checkerFor(function.module).record(function, bindings);
+}
+
+Facts Typer::constant(SourceModule& module, const SyntaxNodeView& item)
+{
+    return state->checkerFor(&module).recordConstant(item);
+}
+
+std::vector<TypePtr> Typer::fields(const TypePtr& named)
+{
+    return state->checkerFor(named->decl->module).fieldTypes(named);
+}
+
+std::vector<std::vector<TypePtr>> Typer::variants(const TypePtr& named)
+{
+    return state->checkerFor(named->decl->module).variantTypes(named);
 }
 
 std::vector<Report> checkTypes(

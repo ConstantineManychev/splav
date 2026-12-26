@@ -11,11 +11,15 @@
 #include "support/file_io.hpp"
 #include "support/utf8_path.hpp"
 #include "syntax/parser.hpp"
+#include "tp/builder.hpp"
+#include "tp/dump.hpp"
+#include "tp/validator.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -44,6 +48,7 @@ struct Options
     std::optional<std::string> library;
     bool check = false;
     bool lowered = false;
+    bool typed = false;
     bool valid = true;
 };
 
@@ -80,6 +85,10 @@ Options parseOptions(Arguments arguments)
             {
                 options.valid = false;
             }
+        }
+        else if (view == "--тп")
+        {
+            options.typed = true;
         }
         else if (view == "--аст")
         {
@@ -278,16 +287,22 @@ int printVersion(Arguments)
     return 0;
 }
 
+int printTyped(const Options& options, const std::string& path);
+
 int printTree(Arguments arguments)
 {
     const Options options = parseOptions(arguments);
     if (!options.valid || options.paths.size() != 1)
     {
-        writeStandardError(
-            "использование: сплав дерево [--режим=модуль|фрагмент|манифест] [--аст] [--язык=ru|en] <файл или ->\n");
+        writeStandardError("использование: сплав дерево [--режим=модуль|фрагмент|манифест] [--аст] [--язык=ru|en] "
+                           "<файл или ->\n              сплав дерево --тп [--библиотека=путь] <файл или пакет>\n");
         return 2;
     }
     const std::string& path = options.paths.front();
+    if (options.typed)
+    {
+        return printTyped(options, path);
+    }
     const std::optional<std::string> source = readSource(path);
     if (!source)
     {
@@ -423,6 +438,74 @@ bool readyToRun(Program& program, const Options& options, Module& module, const 
         writeStandardError(path + ":" + renderReport(report, module.source, options.language) + "\n");
     }
     return reports.empty();
+}
+
+std::filesystem::path entryFile(const std::string& path);
+
+std::string positionText(std::string_view source, uint32_t offset)
+{
+    size_t line = 1;
+    size_t column = 1;
+    for (size_t index = 0; index < offset && index < source.size(); ++index)
+    {
+        if (source[index] == '\n')
+        {
+            ++line;
+            column = 1;
+        }
+        else
+        {
+            column += (static_cast<unsigned char>(source[index]) & 0xC0) != 0x80 ? 1 : 0;
+        }
+    }
+    return std::to_string(line) + ":" + std::to_string(column);
+}
+
+int printTyped(const Options& options, const std::string& path)
+{
+    const std::filesystem::path file = entryFile(path);
+    if (!libraryFound(options, file))
+    {
+        return 2;
+    }
+    const auto program = std::make_shared<Program>(findPackageRoot(file), libraryFor(options, file));
+    Module* module = program->loadEntry(file);
+    if (module == nullptr)
+    {
+        writeStandardError("сплав: не читается файл «" + utf8FromPath(file) + "»\n");
+        return 2;
+    }
+    bool clean = true;
+    for (const std::unique_ptr<Module>& loaded : program->modules())
+    {
+        for (const Diagnostic& diagnostic : loaded->syntax)
+        {
+            writeStandardError(utf8FromPath(loaded->path) + ":"
+                + renderDiagnostic(diagnostic, loaded->source, options.language) + "\n");
+            clean = false;
+        }
+    }
+    if (!clean)
+    {
+        return 1;
+    }
+    for (const Report& report :
+        checkedReports(*program, *module, options.language, MemoryCheck::Performed, snapshotsFor(options, file)))
+    {
+        writeStandardError(utf8FromPath(file) + ":" + renderReport(report, module->source, options.language) + "\n");
+        clean = false;
+    }
+    const tp::Program typed = tp::build(program, *module, makeComptimeEvaluator);
+    writeStandardOutput(tp::dump(typed));
+    for (const tp::Violation& violation : tp::validate(typed))
+    {
+        const Module* source = program->find(violation.module);
+        writeStandardError(violation.module + ":"
+            + (source != nullptr ? positionText(source->source, violation.offset) : std::to_string(violation.offset))
+            + " ТП `" + violation.function + "`: " + violation.message + "\n");
+        clean = false;
+    }
+    return clean ? 0 : 1;
 }
 
 std::filesystem::path entryFile(const std::string& path)
