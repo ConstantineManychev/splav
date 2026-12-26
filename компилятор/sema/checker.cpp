@@ -173,12 +173,16 @@ private:
             return builtinType(key);
         }
         case FieldExpr:
+            return memberTypeOf(context.module, node);
+        case SentinelType:
         {
-            if (const TypeDecl* decl = memberType(context.module, node))
-            {
-                return namedType(decl, std::vector<TypePtr>(decl->parameters.size(), unknownType()));
-            }
-            return unknownType();
+            const std::vector<SyntaxNodeView> parts = node.nodes();
+            auto type = std::make_shared<Type>();
+            type->kind = node.hasToken(Star) ? TypeKind::Pointer : TypeKind::Slice;
+            type->mutableAccess = node.hasToken(KwMut);
+            type->builtin = SENTINEL;
+            type->inner = parts.empty() ? unknownType() : resolveType(parts.back(), context);
+            return type;
         }
         case CallExpr:
             return resolveGeneric(node, context);
@@ -284,7 +288,8 @@ private:
 
     TypePtr aliasedType(const SyntaxNodeView& constant, const TypeContext& context)
     {
-        if (constant.hasToken(Colon) || !aliasesInProgress.insert(constant.offset()).second)
+        const std::pair<const SourceModule*, uint32_t> key{context.module, constant.offset()};
+        if (constant.hasToken(Colon) || !aliasesInProgress.insert(key).second)
         {
             return unknownType();
         }
@@ -300,7 +305,7 @@ private:
             && (initializer.kind() == CallExpr || initializer.kind() == NameExpr || initializer.kind() == FieldExpr);
         const TypePtr type =
             typeLike ? resolveType(initializer, TypeContext{context.module, {}, nullptr}) : unknownType();
-        aliasesInProgress.erase(constant.offset());
+        aliasesInProgress.erase(key);
         return type;
     }
 
@@ -382,6 +387,27 @@ private:
             std::move(notes));
     }
 
+    TypePtr memberTypeOf(SourceModule* context, const SyntaxNodeView& node)
+    {
+        if (const TypeDecl* decl = memberType(context, node))
+        {
+            return namedType(decl, std::vector<TypePtr>(decl->parameters.size(), unknownType()));
+        }
+        const std::vector<SyntaxNodeView> parts = node.nodes();
+        const std::optional<SyntaxToken> member = node.token(Identifier);
+        const std::optional<SyntaxToken> head =
+            parts.empty() || parts.front().kind() != NameExpr ? std::nullopt : parts.front().token(Identifier);
+        const Entry* entry = head && member ? declarations.lookup(context, nameKey(head->text)) : nullptr;
+        if (entry == nullptr || entry->kind != EntryKind::Module || entry->target == nullptr)
+        {
+            return unknownType();
+        }
+        const Entry* found = declarations.lookup(entry->target, nameKey(member->text));
+        return found != nullptr && found->kind == EntryKind::Const
+            ? aliasedType(found->constant, TypeContext{entry->target, {}, nullptr})
+            : unknownType();
+    }
+
     const TypeDecl* memberType(SourceModule* context, const SyntaxNodeView& node)
     {
         const std::vector<SyntaxNodeView> parts = node.nodes();
@@ -435,6 +461,10 @@ private:
         else if (callee.kind() == FieldExpr)
         {
             decl = memberType(context.module, callee);
+            if (decl == nullptr)
+            {
+                return memberTypeOf(context.module, callee);
+            }
         }
         if (decl == nullptr)
         {
@@ -2669,11 +2699,18 @@ private:
         {
             return unknownType();
         }
-        if (const auto cached = constantTypes.find(constant.offset()); cached != constantTypes.end())
+        const std::pair<const SourceModule*, uint32_t> key{owner, constant.offset()};
+        if (const auto cached = constantTypes.find(key); cached != constantTypes.end())
         {
             return cached->second;
         }
-        if (!aliasesInProgress.insert(constant.offset()).second)
+        if (owner != &module)
+        {
+            const TypePtr type = checkerFor(owner)->constType(constant, owner);
+            constantTypes[key] = type;
+            return type;
+        }
+        if (!aliasesInProgress.insert(key).second)
         {
             return unknownType();
         }
@@ -2691,15 +2728,15 @@ private:
             typeContext = TypeContext{owner, {}, nullptr, {}};
             const int savedOpen = openComptime;
             openComptime = 0;
-            type = owner == &module ? settled(infer(parts.back(), unknownType())) : unknownType();
+            type = settled(infer(parts.back(), unknownType()));
             openComptime = savedOpen;
             typeContext = savedContext;
             std::swap(savedReported, reported);
             std::swap(savedReports, reports);
             std::swap(savedScopes, scopes);
         }
-        aliasesInProgress.erase(constant.offset());
-        constantTypes[constant.offset()] = type;
+        aliasesInProgress.erase(key);
+        constantTypes[key] = type;
         return type;
     }
 
@@ -2801,6 +2838,8 @@ private:
             return inferClosure(node, expected);
         case RangeExpr:
             return inferRange(node);
+        case TogetherExpr:
+            return inferTogether(node);
         default:
             for (const SyntaxNodeView& child : node.nodes())
             {
@@ -2836,6 +2875,101 @@ private:
             tuple->arguments.push_back(adopted ? hint : settled(actual));
         }
         return tuple;
+    }
+
+    TypePtr inferTogether(const SyntaxNodeView& node)
+    {
+        const SyntaxNodeView list = node.node(ArgList);
+        const std::vector<SyntaxNodeView> branches = list ? list.nodes() : std::vector<SyntaxNodeView>();
+        const bool racing = node.token(Identifier).has_value();
+        std::vector<TypePtr> types;
+        for (const SyntaxNodeView& branch : branches)
+        {
+            TypePtr type = infer(branch, unknownType());
+            if (racing)
+            {
+                const TypePtr function = valueOf(type);
+                type = function && function->kind == TypeKind::Function ? function->inner : unknownType();
+                if (function && concrete(function) && function->kind != TypeKind::Function)
+                {
+                    reportNode(303, branch,
+                        say("ветвь `вместе.первый` — замыкание, а получен `",
+                            "a `вместе.первый` branch is a closure, found `")
+                            + show(function) + "`");
+                }
+            }
+            types.push_back(valueOf(type));
+        }
+        if (types.empty() || std::any_of(types.begin(), types.end(), [](const TypePtr& type) { return !type; }))
+        {
+            return unknownType();
+        }
+        return racing ? racedType(types, branches) : joinedType(types, branches);
+    }
+
+    TypePtr resultOf(const TypePtr& success, const TypePtr& failure) const
+    {
+        const Entry* entry = declarations.lookup(declarations.prelude, std::string(RESULT_TYPE));
+        return entry != nullptr && entry->kind == EntryKind::Type ? namedType(entry->type, {success, failure})
+                                                                  : unknownType();
+    }
+
+    TypePtr racedType(const std::vector<TypePtr>& types, const std::vector<SyntaxNodeView>& branches)
+    {
+        if (!std::all_of(types.begin(), types.end(),
+                [&](const TypePtr& type) { return isResultType(type) && type->arguments.size() == 2; }))
+        {
+            return unknownType();
+        }
+        TypePtr success = builtinType("никогда");
+        TypePtr failure = builtinType("никогда");
+        for (const TypePtr& type : types)
+        {
+            success = success->kind == TypeKind::Never ? type->arguments[0] : success;
+            failure = failure->kind == TypeKind::Never ? type->arguments[1] : failure;
+        }
+        for (size_t index = 0; index < types.size(); ++index)
+        {
+            expectCompatible(types[index], resultOf(success, failure), branches[index], SyntaxNodeView());
+        }
+        return resultOf(success, failure);
+    }
+
+    TypePtr joinedType(const std::vector<TypePtr>& types, const std::vector<SyntaxNodeView>& branches)
+    {
+        const bool fallible = std::all_of(types.begin(), types.end(),
+            [&](const TypePtr& type) { return isResultType(type) && type->arguments.size() == 2; });
+        std::vector<TypePtr> values;
+        TypePtr failure = builtinType("никогда");
+        for (const TypePtr& type : types)
+        {
+            const TypePtr value = fallible ? type->arguments[0] : type;
+            if (value->kind != TypeKind::Void)
+            {
+                values.push_back(value);
+            }
+            if (fallible && failure->kind == TypeKind::Never)
+            {
+                failure = type->arguments[1];
+            }
+        }
+        for (size_t index = 0; fallible && index < types.size(); ++index)
+        {
+            expectCompatible(types[index]->arguments[1], failure, branches[index], SyntaxNodeView());
+        }
+        TypePtr joined = builtinType("пусто");
+        if (values.size() == 1)
+        {
+            joined = values.front();
+        }
+        else if (values.size() > 1)
+        {
+            auto tuple = std::make_shared<Type>();
+            tuple->kind = TypeKind::Tuple;
+            tuple->arguments = values;
+            joined = tuple;
+        }
+        return fallible ? resultOf(joined, failure) : joined;
     }
 
     TypePtr inferRange(const SyntaxNodeView& node)
@@ -2913,7 +3047,8 @@ private:
             return expected && expected->kind == TypeKind::Float ? expected : builtinType("компил_вещ");
         case String:
         case RawString:
-            return builtinType("стр");
+            return expected && expected->kind == TypeKind::Slice && expected->builtin == SENTINEL ? expected
+                                                                                                  : builtinType("стр");
         case Char:
             return builtinType("сим");
         case Byte:
@@ -3089,6 +3224,10 @@ private:
                     {
                         return *builtin;
                     }
+                    if (const std::optional<TypePtr> builtin = pointerMethod(stripped, *member, values, node))
+                    {
+                        return *builtin;
+                    }
                     const FunctionInfo* method = nullptr;
                     if (stripped && stripped->kind == TypeKind::Named)
                     {
@@ -3229,6 +3368,26 @@ private:
             return pair;
         }
         return std::nullopt;
+    }
+
+    std::optional<TypePtr> pointerMethod(const TypePtr& receiver, const SyntaxToken& member,
+        const std::vector<SyntaxNodeView>& values, const SyntaxNodeView& node)
+    {
+        if (!receiver || receiver->kind != TypeKind::Pointer || nameKey(member.text) != "доНуля")
+        {
+            return std::nullopt;
+        }
+        if (!values.empty())
+        {
+            reportArity(node, "доНуля", 0, values.size(), false);
+        }
+        inferArguments(values);
+        expectCompatible(receiver->inner, builtinType("н8"), node, SyntaxNodeView());
+        auto text = std::make_shared<Type>();
+        text->kind = TypeKind::Slice;
+        text->builtin = SENTINEL;
+        text->inner = builtinType("н8");
+        return text;
     }
 
     TypePtr structField(const TypePtr& owner, const std::string& key)
@@ -3497,6 +3656,31 @@ private:
         }
     }
 
+    static bool foreignFunction(const FunctionInfo& function)
+    {
+        return function.module->kind == ModuleKind::CHeader || function.signature.hasToken(KwExtern);
+    }
+
+    bool weakensToC(const TypePtr& actual, const TypePtr& declared) const
+    {
+        if (!actual || !declared)
+        {
+            return false;
+        }
+        const bool nullable = declared->kind == TypeKind::Optional;
+        const TypePtr pointer = nullable ? declared->inner : declared;
+        if (!pointer || pointer->kind != TypeKind::Pointer)
+        {
+            return false;
+        }
+        TypePtr given = nullable && actual->kind == TypeKind::Optional ? actual->inner : actual;
+        if (!given || (given->kind != TypeKind::Reference && given->kind != TypeKind::Pointer))
+        {
+            return false;
+        }
+        return pointer->inner->kind == TypeKind::Void || compatible(stripReferences(given->inner), pointer->inner);
+    }
+
     TypePtr callFunction(const FunctionInfo& function, const SyntaxNodeView& call,
         const std::vector<SyntaxNodeView>& values, const TypePtr& receiver, bool instance, const TypePtr& expected,
         const std::map<std::string, TypePtr>& extra = {})
@@ -3584,7 +3768,10 @@ private:
             else
             {
                 const TypePtr actual = infer(values[valueIndex], declared);
-                expectCompatible(actual, declared, values[valueIndex], SyntaxNodeView());
+                if (!foreignFunction(function) || !weakensToC(actual, declared))
+                {
+                    expectCompatible(actual, declared, values[valueIndex], SyntaxNodeView());
+                }
             }
             ++valueIndex;
         }
@@ -4401,6 +4588,15 @@ private:
             scopes.pop_back();
         }
         checkCoverageOf(node, scrutinee);
+        if (!isKnown(result))
+        {
+            const bool valueless = std::all_of(yielded.begin(), yielded.end(),
+                [](const auto& value) { return value.second->kind == TypeKind::Never; });
+            if (valueless)
+            {
+                result = completes(node) ? builtinType("пусто") : builtinType("никогда");
+            }
+        }
         result = settled(result);
         if (used)
         {
@@ -4783,7 +4979,7 @@ private:
     TypeContext typeContext;
     bool regionContext = false;
     std::set<std::string> reportedBounds;
-    std::set<uint32_t> aliasesInProgress;
+    std::set<std::pair<const SourceModule*, uint32_t>> aliasesInProgress;
     std::unique_ptr<ComptimeEvaluator> evaluator;
     std::map<std::string, TypePtr> refinements;
     int openComptime = 0;
@@ -4795,7 +4991,7 @@ private:
     std::map<SourceModule*, std::unique_ptr<Checker>> nested;
     std::map<const FunctionInfo*, std::set<std::pair<uint16_t, uint32_t>>> bases;
     std::set<std::pair<uint16_t, uint32_t>> reported;
-    std::map<uint32_t, TypePtr> constantTypes;
+    std::map<std::pair<const SourceModule*, uint32_t>, TypePtr> constantTypes;
     std::set<uint32_t> discarded;
     std::set<uint32_t> diverging;
     std::map<uint32_t, bool> decisions;

@@ -67,8 +67,7 @@ Declarations::Declarations(Program& owner, SourceModule& main) : program(owner)
     {
         SourceModule* next = pending.back();
         pending.pop_back();
-        if (next == nullptr || !seen.insert(next).second || next->kind != ModuleKind::Source || !next->root
-            || !next->syntax.empty())
+        if (next == nullptr || !seen.insert(next).second || !next->root || !next->syntax.empty())
         {
             continue;
         }
@@ -177,18 +176,7 @@ void Declarations::collect(SourceModule& module)
             break;
         }
         case CInclude:
-            if (const std::optional<SyntaxToken> alias = item.token(Identifier))
-            {
-                scope[nameKey(alias->text)] = Entry{EntryKind::Header, nullptr, nullptr, {}, nullptr};
-            }
-            else if (const std::optional<SyntaxToken> file = item.token(String))
-            {
-                std::string header(file->text.substr(1, file->text.size() - 2));
-                const size_t slash = header.find_last_of('/');
-                header = header.substr(slash == std::string::npos ? 0 : slash + 1);
-                scope[nameKey(header.substr(0, header.find('.')))] =
-                    Entry{EntryKind::Header, nullptr, nullptr, {}, nullptr};
-            }
+            includeHeader(item, scope);
             break;
         case ConstDecl:
             if (const std::optional<SyntaxToken> name = item.token(Identifier))
@@ -229,6 +217,30 @@ void Declarations::collect(SourceModule& module)
             break;
         }
     }
+}
+
+void Declarations::includeHeader(const SyntaxNodeView& item, std::map<std::string, Entry>& scope)
+{
+    const std::optional<SyntaxToken> file = item.token(String);
+    if (!file)
+    {
+        return;
+    }
+    const std::string header(file->text.substr(1, file->text.size() - 2));
+    std::string name;
+    if (const std::optional<SyntaxToken> alias = item.token(Identifier))
+    {
+        name = nameKey(alias->text);
+    }
+    else
+    {
+        const size_t slash = header.find_last_of('/');
+        const std::string base = header.substr(slash == std::string::npos ? 0 : slash + 1);
+        name = nameKey(base.substr(0, base.find('.')));
+    }
+    SourceModule* target = program.header(header);
+    scope[name] = target != nullptr && target->root ? Entry{EntryKind::Module, nullptr, nullptr, {}, target}
+                                                    : Entry{EntryKind::Header, nullptr, nullptr, {}, nullptr};
 }
 
 void Declarations::describe(TypeDecl& decl)

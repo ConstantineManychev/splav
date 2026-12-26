@@ -87,6 +87,7 @@ public:
 
 private:
     void collect(Module& module);
+    void includeHeader(const SyntaxNodeView& item, std::map<std::string, Entry>& scope);
     void describe(TypeDecl& decl);
     FunctionInfo& addFunction(Module& module, const SyntaxNodeView& item, const SyntaxNodeView& signature);
     void linkMembers(Module& module);

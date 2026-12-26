@@ -198,12 +198,13 @@ std::string typeText(const TypePtr& type, const Module* context, const Module* p
     case TypeKind::Optional:
         return "?" + typeText(type->inner, context, prelude);
     case TypeKind::Slice:
-        return std::string(type->mutableAccess ? "[]изм " : "[]") + typeText(type->inner, context, prelude);
+        return std::string(type->builtin == SENTINEL ? "[:0]" : "[]") + (type->mutableAccess ? "изм " : "")
+            + typeText(type->inner, context, prelude);
     case TypeKind::Array:
         return "[" + (type->builtin.empty() ? std::string("_") : type->builtin) + "]"
             + typeText(type->inner, context, prelude);
     case TypeKind::Pointer:
-        return "*" + typeText(type->inner, context, prelude);
+        return std::string(type->builtin == SENTINEL ? "[*:0]" : "*") + typeText(type->inner, context, prelude);
     case TypeKind::Tuple:
         return "(" + listText(type->arguments, context, prelude) + ")";
     case TypeKind::Vector:

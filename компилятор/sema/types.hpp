@@ -95,6 +95,8 @@ struct TypeDecl
     uint32_t nameLength = 0;
 };
 
+constexpr const char* SENTINEL = "0";
+
 TypePtr makeType(TypeKind kind);
 TypePtr unknownType();
 TypePtr builtinType(const std::string& name);

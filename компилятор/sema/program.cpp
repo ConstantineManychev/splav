@@ -16,6 +16,12 @@ constexpr std::string_view MANIFEST_NAME = "пакет.спл";
 constexpr std::string_view LIBRARY_DIRECTORY = "библиотека";
 constexpr std::string_view PRELUDE_MODULE = "ядро.прелюдия";
 
+std::filesystem::path snapshotOf(const std::filesystem::path& libraryRoot, const std::string& header)
+{
+    return libraryRoot.parent_path() / pathFromUtf8("модель") / pathFromUtf8("заголовки")
+        / (pathFromUtf8(header).stem().native() + pathFromUtf8(".спл").native());
+}
+
 bool isFile(const std::filesystem::path& path)
 {
     std::error_code failure;
@@ -202,6 +208,18 @@ Module* Program::header(const std::string& file)
     auto module = std::make_unique<Module>();
     module->name = file;
     module->kind = ModuleKind::CHeader;
+    if (libraryRoot)
+    {
+        const std::filesystem::path snapshot = snapshotOf(*libraryRoot, file);
+        if (std::optional<std::string> text = readFile(snapshot))
+        {
+            module->path = snapshot;
+            module->source = std::move(*text);
+            const Parse parsed = parse(module->source, ParseMode::Module);
+            module->root = parsed.root;
+            module->syntax = parsed.diagnostics;
+        }
+    }
     Module* stored = store(std::move(module));
     headers[file] = stored;
     return stored;
