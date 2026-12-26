@@ -3,6 +3,7 @@
 #include "format/formatter.hpp"
 #include "interp/comptime.hpp"
 #include "interp/interpreter.hpp"
+#include "lsp/server.hpp"
 #include "sema/checker.hpp"
 #include "sema/memory/ast.hpp"
 #include "sema/memory/check.hpp"
@@ -221,7 +222,7 @@ std::vector<Report> checkedReports(Program& program, Module& module, Language la
     const std::optional<std::filesystem::path>& snapshots = std::nullopt)
 {
     std::vector<Report> reports = resolveNames(program, module, language, makeComptimeEvaluator);
-    if (blocksLaterStages(reports))
+    if (blocksLaterStages(reports) || !program.brokenDependencies(module).empty())
     {
         return reports;
     }
@@ -236,6 +237,20 @@ std::vector<Report> checkedReports(Program& program, Module& module, Language la
     return reports;
 }
 
+bool reportBrokenDependencies(const Program& program, const Module& entry, Language language)
+{
+    const std::vector<const Module*> broken = program.brokenDependencies(entry);
+    for (const Module* module : broken)
+    {
+        for (const Diagnostic& diagnostic : module->syntax)
+        {
+            writeStandardError(
+                utf8FromPath(module->path) + ":" + renderDiagnostic(diagnostic, module->source, language) + "\n");
+        }
+    }
+    return !broken.empty();
+}
+
 bool reportNames(const Options& options, const std::string& path)
 {
     const std::filesystem::path file = pathFromUtf8(path);
@@ -247,6 +262,10 @@ bool reportNames(const Options& options, const std::string& path)
     }
     std::vector<Report> reports =
         checkedReports(program, *module, options.language, MemoryCheck::Performed, snapshotsFor(options, file));
+    if (reportBrokenDependencies(program, *module, options.language))
+    {
+        return false;
+    }
     for (const Report& report : reports)
     {
         writeStandardError(path + ":" + renderReport(report, module->source, options.language) + "\n");
@@ -433,6 +452,10 @@ bool readyToRun(Program& program, const Options& options, Module& module, const 
         return false;
     }
     const std::vector<Report> reports = checkedReports(program, module, options.language, MemoryCheck::Skipped);
+    if (reportBrokenDependencies(program, module, options.language))
+    {
+        return false;
+    }
     for (const Report& report : reports)
     {
         writeStandardError(path + ":" + renderReport(report, module.source, options.language) + "\n");
@@ -489,8 +512,13 @@ int printTyped(const Options& options, const std::string& path)
     {
         return 1;
     }
-    for (const Report& report :
-        checkedReports(*program, *module, options.language, MemoryCheck::Performed, snapshotsFor(options, file)))
+    const std::vector<Report> reports =
+        checkedReports(*program, *module, options.language, MemoryCheck::Performed, snapshotsFor(options, file));
+    if (reportBrokenDependencies(*program, *module, options.language))
+    {
+        return 1;
+    }
+    for (const Report& report : reports)
     {
         writeStandardError(utf8FromPath(file) + ":" + renderReport(report, module->source, options.language) + "\n");
         clean = false;
@@ -640,12 +668,72 @@ int testFilesCommand(Arguments arguments)
     return clean && passed == total ? 0 : 1;
 }
 
+std::optional<size_t> contentLength()
+{
+    constexpr std::string_view LENGTH = "Content-Length:";
+    std::optional<size_t> length;
+    for (;;)
+    {
+        const std::optional<std::string> header = readStandardLine();
+        if (!header)
+        {
+            return std::nullopt;
+        }
+        if (header->empty() && length)
+        {
+            return length;
+        }
+        if (header->starts_with(LENGTH))
+        {
+            const size_t start = header->find_first_not_of(' ', LENGTH.size());
+            size_t value = 0;
+            if (start != std::string::npos)
+            {
+                std::from_chars(header->data() + start, header->data() + header->size(), value);
+            }
+            length = value;
+        }
+    }
+}
+
+int serveLanguage(Arguments arguments)
+{
+    const Options options = parseOptions(arguments);
+    if (!options.valid || !options.paths.empty())
+    {
+        writeStandardError("использование: сплав lsp [--библиотека=путь]\n");
+        return 2;
+    }
+    lsp::Server server(options.library ? std::optional(pathFromUtf8(*options.library)) : std::nullopt);
+    while (!server.finished())
+    {
+        const std::optional<size_t> length = contentLength();
+        const std::optional<std::string> body = length ? readStandardBytes(*length) : std::nullopt;
+        if (!body)
+        {
+            break;
+        }
+        const std::optional<lsp::Json> message = lsp::Json::parse(*body);
+        if (!message)
+        {
+            continue;
+        }
+        for (const lsp::Json& reply : server.handle(*message))
+        {
+            const std::string text = reply.dump();
+            writeStandardOutput("Content-Length: " + std::to_string(text.size()) + "\r\n\r\n" + text);
+        }
+    }
+    return server.exitCode();
+}
+
 constexpr std::array COMMANDS = {
     Command{"формат", "fmt", "привести файлы к каноническому виду", formatFiles},
     Command{"проверить", "check", "проверить синтаксис файлов", checkFiles},
     Command{"запустить", "run", "исполнить программу интерпретатором", runFile},
     Command{"тест", "test", "исполнить функции `[Тест]` интерпретатором", testFilesCommand},
     Command{"дерево", "tree", "отладочная печать синтаксического дерева", printTree},
+    Command{"lsp", "language-server", "языковой сервер для редактора (LSP по stdio)", serveLanguage},
     Command{"версия", "version", "напечатать версию компилятора", printVersion},
 };
 

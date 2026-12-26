@@ -67,7 +67,7 @@ Declarations::Declarations(Program& owner, SourceModule& main) : program(owner)
     {
         SourceModule* next = pending.back();
         pending.pop_back();
-        if (next == nullptr || !seen.insert(next).second || !next->root || !next->syntax.empty())
+        if (next == nullptr || !seen.insert(next).second || !next->readable())
         {
             continue;
         }

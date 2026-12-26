@@ -4,6 +4,7 @@ add_subdirectory(syntax)
 add_subdirectory(sema)
 add_subdirectory(interp)
 add_subdirectory(tp)
+add_subdirectory(lsp)
 add_subdirectory(format)
 add_subdirectory(driver)
 

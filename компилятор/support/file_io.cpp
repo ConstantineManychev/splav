@@ -55,9 +55,48 @@ std::string readStandardInput()
     }
 }
 
+std::optional<std::string> readStandardLine()
+{
+    std::string line;
+    for (;;)
+    {
+        const int symbol = std::fgetc(stdin);
+        if (symbol == EOF)
+        {
+            return line.empty() ? std::nullopt : std::optional<std::string>(line);
+        }
+        if (symbol == '\n')
+        {
+            if (!line.empty() && line.back() == '\r')
+            {
+                line.pop_back();
+            }
+            return line;
+        }
+        line.push_back(static_cast<char>(symbol));
+    }
+}
+
+std::optional<std::string> readStandardBytes(size_t count)
+{
+    std::string contents(count, '\0');
+    size_t filled = 0;
+    while (filled < count)
+    {
+        const size_t read = std::fread(contents.data() + filled, 1, count - filled, stdin);
+        if (read == 0)
+        {
+            return std::nullopt;
+        }
+        filled += read;
+    }
+    return contents;
+}
+
 void writeStandardOutput(std::string_view text)
 {
     std::fwrite(text.data(), 1, text.size(), stdout);
+    std::fflush(stdout);
 }
 
 void writeStandardError(std::string_view text)

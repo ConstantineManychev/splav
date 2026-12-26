@@ -126,7 +126,15 @@ Module* Program::store(std::unique_ptr<Module> module)
 
 Module* Program::read(const std::string& name, const std::filesystem::path& path, bool library)
 {
-    std::optional<std::string> text = readFile(path);
+    std::optional<std::string> text;
+    if (const auto held = overlays.find(std::filesystem::absolute(path).lexically_normal()); held != overlays.end())
+    {
+        text = held->second;
+    }
+    else
+    {
+        text = readFile(path);
+    }
     if (!text)
     {
         return nullptr;
@@ -136,10 +144,35 @@ Module* Program::read(const std::string& name, const std::filesystem::path& path
     module->path = path;
     module->source = std::move(*text);
     module->library = library;
-    const Parse parsed = parse(module->source, ParseMode::Module);
+    const bool resume = recovering.contains(std::filesystem::absolute(path).lexically_normal());
+    const Parse parsed = parse(module->source, ParseMode::Module, resume ? Recovery::Resume : Recovery::Stop);
+    module->resumed = resume;
     module->root = parsed.root;
     module->syntax = parsed.diagnostics;
     return store(std::move(module));
+}
+
+std::vector<const Module*> Program::brokenDependencies(const Module& entry) const
+{
+    std::vector<const Module*> broken;
+    for (const std::unique_ptr<Module>& module : loaded)
+    {
+        if (module.get() != &entry && !module->syntax.empty())
+        {
+            broken.push_back(module.get());
+        }
+    }
+    return broken;
+}
+
+void Program::recoverFrom(const std::filesystem::path& file)
+{
+    recovering.insert(std::filesystem::absolute(file).lexically_normal());
+}
+
+void Program::overlay(const std::filesystem::path& file, std::string contents)
+{
+    overlays[std::filesystem::absolute(file).lexically_normal()] = std::move(contents);
 }
 
 Module* Program::loadEntry(const std::filesystem::path& file)
@@ -169,7 +202,7 @@ Module* Program::loadSource(const std::string& source, const std::string& name)
 std::optional<std::filesystem::path> Program::locate(const std::string& name) const
 {
     const std::filesystem::path local = pathOfModule(packageRoot, name);
-    if (isFile(local))
+    if (isFile(local) || overlays.contains(std::filesystem::absolute(local).lexically_normal()))
     {
         return local;
     }

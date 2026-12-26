@@ -18,6 +18,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         {
             std::abort();
         }
+        const splav::Parse resumed = splav::parse(source, mode, splav::Recovery::Resume);
+        if (resumed.root->text() != source || resumed.diagnostics.empty() != parsed.diagnostics.empty())
+        {
+            std::abort();
+        }
         if (!parsed.diagnostics.empty())
         {
             continue;

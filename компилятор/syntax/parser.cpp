@@ -28,6 +28,7 @@ struct ExpressionFlags
     bool noMembership = false;
 };
 
+constexpr size_t MAX_RECOVERIES = 64;
 constexpr ExpressionFlags HEADER{true, false};
 constexpr ExpressionFlags LOOP_CONDITION{true, true};
 
@@ -153,8 +154,8 @@ std::vector<ParserToken> filterTokens(const std::vector<Token>& tokens)
 class Parser
 {
 public:
-    Parser(std::string_view text, std::vector<Token> lexed)
-        : source(text), raw(std::move(lexed)), tokens(filterTokens(raw))
+    Parser(std::string_view text, std::vector<Token> lexed, Recovery mode)
+        : source(text), raw(std::move(lexed)), tokens(filterTokens(raw)), resume(mode == Recovery::Resume)
     {
     }
 
@@ -188,10 +189,11 @@ public:
         {
             result.diagnostics.push_back(std::move(*lexicalError));
         }
-        else if (error)
+        if (error && (resume || !lexicalError))
         {
-            result.diagnostics.push_back(std::move(*error));
+            recovered.push_back(std::move(*error));
         }
+        std::move(recovered.begin(), recovered.end(), std::back_inserter(result.diagnostics));
         return result;
     }
 
@@ -241,11 +243,23 @@ private:
         int saved;
     };
 
+    struct Mark
+    {
+        size_t position;
+        size_t rawCursor;
+        uint32_t emitted;
+        SyntaxKind lastKind;
+        size_t openCount;
+        size_t childCount;
+    };
+
     std::string_view source;
     std::vector<Token> raw;
     std::vector<ParserToken> tokens;
     GreenBuilder builder;
     std::optional<Diagnostic> error;
+    std::vector<Diagnostic> recovered;
+    bool resume = false;
     size_t position = 0;
     size_t rawCursor = 0;
     uint32_t emitted = 0;
@@ -474,7 +488,7 @@ private:
         {
             skipEnds();
         }
-        else if (!at(RBrace) && !at(EndOfFile))
+        else if (!at(RBrace) && !at(EndOfFile) && !(!recovered.empty() && itemAtMargin(position)))
         {
             fail(Message::ExpectedNewline);
         }
@@ -492,12 +506,120 @@ private:
             ParserToken{Question, Question, whole.offset + 1, 1});
     }
 
+    Mark mark()
+    {
+        flushTrivia();
+        return Mark{position, rawCursor, emitted, lastKind, builder.openNodes(), builder.checkpoint()};
+    }
+
+    void rewind(const Mark& saved)
+    {
+        position = saved.position;
+        rawCursor = saved.rawCursor;
+        emitted = saved.emitted;
+        lastKind = saved.lastKind;
+        builder.rollback(saved.openCount, saved.childCount);
+    }
+
+    bool canResume() const
+    {
+        return resume && failed && recovered.size() < MAX_RECOVERIES;
+    }
+
+    void absorb()
+    {
+        recovered.push_back(std::move(*error));
+        error.reset();
+        failed = false;
+    }
+
+    size_t columnOf(uint32_t offset) const
+    {
+        const size_t newline = offset == 0 ? std::string_view::npos : source.rfind('\n', offset - 1);
+        return offset - (newline == std::string_view::npos ? 0 : newline + 1);
+    }
+
+    size_t indentOf(uint32_t offset) const
+    {
+        const uint32_t start = offset - static_cast<uint32_t>(columnOf(offset));
+        const size_t first = source.find_first_not_of(" \t", start);
+        return (first == std::string_view::npos ? source.size() : first) - start;
+    }
+
+    bool opensLine() const
+    {
+        const uint32_t offset = tokens[position].offset;
+        return position == 0
+            || source.substr(0, offset).find('\n', tokens[position - 1].offset) != std::string_view::npos;
+    }
+
+    bool itemAtMargin(size_t index) const
+    {
+        return startsItem(tokens[index].kind) && columnOf(tokens[index].offset) == 0;
+    }
+
+    void skipBroken(bool topLevel)
+    {
+        const size_t indent = indentOf(tokens[position].offset);
+        start(Error);
+        int braces = 0;
+        bool consumed = false;
+        while (!at(EndOfFile))
+        {
+            const SyntaxKind current = kind();
+            const bool newLine = consumed && opensLine();
+            if (newLine && itemAtMargin(position))
+            {
+                break;
+            }
+            if (newLine && braces == 0 && current != LBrace && current != KwElse && current != RBrace
+                && current != StatementEnd && indentOf(tokens[position].offset) <= indent)
+            {
+                break;
+            }
+            if (current == RBrace)
+            {
+                if (braces == 0 && !topLevel)
+                {
+                    break;
+                }
+                braces -= braces > 0 ? 1 : 0;
+            }
+            else if (current == LBrace)
+            {
+                ++braces;
+            }
+            if (current == StatementEnd)
+            {
+                ++position;
+            }
+            else
+            {
+                bump();
+            }
+            consumed = true;
+        }
+        finish();
+    }
+
+    void recover(const Mark& saved, bool topLevel)
+    {
+        absorb();
+        rewind(saved);
+        skipBroken(topLevel);
+    }
+
     void parseModule()
     {
         skipEnds();
         while (!at(EndOfFile))
         {
+            const Mark saved = mark();
             parseItem();
+            if (canResume())
+            {
+                recover(saved, true);
+            }
             skipEnds();
         }
     }
@@ -918,11 +1040,33 @@ private:
         start(Block);
         expect(LBrace);
         skipEnds();
-        while (until(RBrace))
+        while (until(RBrace) && !(resume && at(EndOfFile)))
         {
+            if (!recovered.empty() && itemAtMargin(position))
+            {
+                break;
+            }
+            const Mark saved = mark();
             parseStatement();
+            if (!canResume())
+            {
+                continue;
+            }
+            if (itemAtMargin(saved.position))
+            {
+                error.reset();
+                failed = false;
+                rewind(saved);
+                break;
+            }
+            recover(saved, false);
+            skipEnds();
         }
         expect(RBrace);
+        if (canResume())
+        {
+            absorb();
+        }
         finish();
     }
 
@@ -1976,10 +2120,10 @@ private:
 
 }
 
-Parse parse(std::string_view source, ParseMode mode)
+Parse parse(std::string_view source, ParseMode mode, Recovery recovery)
 {
     Lexed lexed = lex(source);
-    return Parser(source, std::move(lexed.tokens)).run(mode, std::move(lexed.error));
+    return Parser(source, std::move(lexed.tokens), recovery).run(mode, std::move(lexed.error));
 }
 
 }

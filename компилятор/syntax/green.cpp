@@ -188,6 +188,12 @@ size_t GreenBuilder::openNodes() const
     return open.size();
 }
 
+void GreenBuilder::rollback(size_t openCount, size_t childCount)
+{
+    open.erase(open.begin() + static_cast<std::ptrdiff_t>(openCount), open.end());
+    children.erase(children.begin() + static_cast<std::ptrdiff_t>(childCount), children.end());
+}
+
 std::shared_ptr<const GreenNode> GreenBuilder::finish()
 {
     while (open.size() > 1)

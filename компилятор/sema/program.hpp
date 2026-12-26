@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,12 @@ struct Module
     std::shared_ptr<const GreenNode> root;
     std::vector<Diagnostic> syntax;
     bool library = false;
+    bool resumed = false;
+
+    bool readable() const
+    {
+        return root != nullptr && (syntax.empty() || resumed);
+    }
 };
 
 class Program
@@ -35,6 +42,8 @@ class Program
 public:
     Program(std::filesystem::path packageRoot, std::optional<std::filesystem::path> libraryRoot);
 
+    void overlay(const std::filesystem::path& file, std::string contents);
+    void recoverFrom(const std::filesystem::path& file);
     Module* loadEntry(const std::filesystem::path& file);
     Module* loadSource(const std::string& source, const std::string& name);
     Module* find(const std::string& name);
@@ -43,6 +52,7 @@ public:
     Module* prelude();
 
     const std::vector<std::unique_ptr<Module>>& modules() const;
+    std::vector<const Module*> brokenDependencies(const Module& entry) const;
 
 private:
     Module* store(std::unique_ptr<Module> module);
@@ -53,6 +63,8 @@ private:
     std::vector<std::unique_ptr<Module>> loaded;
     std::map<std::string, Module*> byName;
     std::map<std::string, Module*> headers;
+    std::map<std::filesystem::path, std::string> overlays;
+    std::set<std::filesystem::path> recovering;
 };
 
 std::filesystem::path findPackageRoot(const std::filesystem::path& file);

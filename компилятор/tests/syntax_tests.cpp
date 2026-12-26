@@ -49,6 +49,17 @@ SPLAV_TEST(parsesCorpusLosslessly, "синтаксис: корпус разби�
         {
             context.fail(file.name + ": дерево печатается не байт в байт");
         }
+        const Parse resumed = parse(file.source, file.mode, Recovery::Resume);
+        context.expectEqual(resumed.root->text(), file.source, file.name + ": текст при восстановлении");
+        if (parsed.diagnostics.empty())
+        {
+            context.expectEqual(dumpTree(*resumed.root), dumpTree(*parsed.root), file.name + ": дерево без ошибок");
+        }
+        else if (resumed.diagnostics.empty()
+            || renderDiagnostic(resumed.diagnostics.front(), file.source, Language::Russian) != reported)
+        {
+            context.fail(file.name + ": первая ошибка при восстановлении другая");
+        }
     }
     context.expectEqual(rejected, EXPECTED_REJECTED_FILES, "число злых примеров синтаксиса");
 }
@@ -72,7 +83,47 @@ SPLAV_TEST(keepsEveryByteOfBrokenInput, "синтаксис: дерево хра
         for (const ParseMode mode : {ParseMode::Module, ParseMode::Fragment, ParseMode::Manifest})
         {
             context.expectEqual(parse(source, mode).root->text(), source, "текст дерева");
+            context.expectEqual(
+                parse(source, mode, Recovery::Resume).root->text(), source, "текст дерева при восстановлении");
         }
+    }
+}
+
+SPLAV_TEST(resumesAfterErrors, "синтаксис: восстановление сообщает каждую ошибку и сохраняет соседей")
+{
+    struct Case
+    {
+        std::string name;
+        std::string source;
+        size_t diagnostics;
+        std::vector<std::string> items;
+    };
+    const std::string first = "функ первая()\n{\n    возврат\n}\n\n";
+    const std::string second = "функ вторая()\n{\n    а = 1\n}\n";
+    const std::vector<Case> cases = {
+        {"две инструкции", "функ первая()\n{\n    а = )\n    б = 1\n    в = ]\n}\n\n" + second, 2,
+            {"первая", "вторая"}},
+        {"незакрытая скобка", "функ первая()\n{\n    а = ф(\n    б = 1\n}\n\n" + second, 1, {"первая", "вторая"}},
+        {"лишняя }", first + "}\n\n" + second, 1, {"первая", "вторая"}},
+        {"незакрытый блок", "функ первая()\n{\n    возврат\n\n" + second, 1, {"первая", "вторая"}},
+        {"скобка в строке", "функ первая()\n{\n    а = \"{\" +\n}\n\n" + second, 1, {"первая", "вторая"}},
+        {"сломанный заголовок", "функ (\n{\n    а = 1\n}\n\n" + second, 1, {"вторая"}},
+    };
+    for (const Case& item : cases)
+    {
+        const Parse parsed = parse(item.source, ParseMode::Module, Recovery::Resume);
+        context.expectEqual(parsed.root->text(), item.source, item.name + ": текст");
+        context.expectEqual(parsed.diagnostics.size(), item.diagnostics, item.name + ": число ошибок");
+        std::vector<std::string> names;
+        for (const GreenElement& child : parsed.root->children())
+        {
+            if (child.node() != nullptr && child.node()->kind() == SyntaxKind::FunctionDecl)
+            {
+                const std::string text = child.node()->text();
+                names.push_back(text.substr(text.find(' ') + 1, text.find('(') - text.find(' ') - 1));
+            }
+        }
+        context.expect(names == item.items, item.name + ": объявления");
     }
 }
 

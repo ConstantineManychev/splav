@@ -64,6 +64,7 @@ public:
     void token(SyntaxKind kind, std::string_view text);
     size_t checkpoint() const;
     size_t openNodes() const;
+    void rollback(size_t openCount, size_t childCount);
     std::shared_ptr<const GreenNode> finish();
 
 private:

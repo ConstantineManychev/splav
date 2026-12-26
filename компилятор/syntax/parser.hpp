@@ -18,12 +18,18 @@ enum class ParseMode : uint8_t
     Manifest,
 };
 
+enum class Recovery : uint8_t
+{
+    Stop,
+    Resume,
+};
+
 struct Parse
 {
     std::shared_ptr<const GreenNode> root;
     std::vector<Diagnostic> diagnostics;
 };
 
-Parse parse(std::string_view source, ParseMode mode);
+Parse parse(std::string_view source, ParseMode mode, Recovery recovery = Recovery::Stop);
 
 }
