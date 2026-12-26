@@ -907,6 +907,7 @@ private:
         if (body)
         {
             checkBlock(body);
+            checkCompletion(function, body);
         }
         functions.pop_back();
     }
@@ -1269,6 +1270,172 @@ private:
         return type ? type : unknownType();
     }
 
+    void expectCondition(const SyntaxNodeView& node)
+    {
+        const TypePtr boolean = builtinType("бул");
+        expectCompatible(infer(node, boolean), boolean, node, SyntaxNodeView());
+    }
+
+    TypePtr valueOf(const TypePtr& type) const
+    {
+        return refined(stripReferences(type));
+    }
+
+    static bool integerKind(const TypePtr& type)
+    {
+        return type && (type->kind == TypeKind::Integer || type->kind == TypeKind::LiteralInteger);
+    }
+
+    static bool literalKind(const TypePtr& type)
+    {
+        return type && (type->kind == TypeKind::LiteralInteger || type->kind == TypeKind::LiteralFloat);
+    }
+
+    void expectInteger(const TypePtr& actual, const SyntaxNodeView& node)
+    {
+        const TypePtr value = valueOf(actual);
+        if (!concrete(value) || integerKind(value))
+        {
+            return;
+        }
+        reportNode(303, node, say("ожидалось целое, а получен `", "expected an integer, found `") + show(value) + "`");
+    }
+
+    static bool assignableKind(SyntaxKind kind)
+    {
+        return kind == NameExpr || kind == FieldExpr || kind == IndexExpr;
+    }
+
+    bool assignable(const SyntaxNodeView& target, bool plain) const
+    {
+        if (assignableKind(target.kind()))
+        {
+            return true;
+        }
+        const std::vector<SyntaxNodeView> parts = target.nodes();
+        switch (target.kind())
+        {
+        case PrefixExpr:
+            return target.hasToken(Star);
+        case ParenExpr:
+            return !parts.empty() && assignable(parts.front(), plain);
+        case Placeholder:
+            return plain;
+        case TupleExpr:
+            return plain && std::all_of(parts.begin(), parts.end(), [&](const SyntaxNodeView& part) {
+                return assignable(part, plain);
+            });
+        case CompoundLiteral:
+            return plain;
+        case CallExpr:
+        {
+            const std::optional<SyntaxToken> variant =
+                parts.empty() || parts.front().kind() != NameExpr ? std::nullopt : parts.front().token(Identifier);
+            return plain && variant && startsUppercase(variant->text);
+        }
+        default:
+            return false;
+        }
+    }
+
+    bool completes(const SyntaxNodeView& node) const
+    {
+        const std::vector<SyntaxNodeView> parts = node.nodes();
+        const auto all = [&](auto begin)
+        { return std::all_of(begin, parts.end(), [&](const SyntaxNodeView& part) { return completes(part); }); };
+        switch (node.kind())
+        {
+        case Block:
+            return all(parts.begin());
+        case ReturnStmt:
+        case BreakStmt:
+        case ContinueStmt:
+            return false;
+        case IfStmt:
+        {
+            if (const auto decided = decisions.find(node.offset()); decided != decisions.end())
+            {
+                const size_t chosen = decided->second ? 1 : 2;
+                return chosen >= parts.size() || completes(parts[chosen]);
+            }
+            return parts.size() < 3 || completes(parts[1]) || completes(parts[2]);
+        }
+        case LoopStmt:
+        {
+            const bool conditional = std::any_of(
+                parts.begin(), parts.end(), [](const SyntaxNodeView& part) { return part.kind() != Block; });
+            const std::optional<SyntaxToken> label = node.hasToken(Colon) ? node.token(Identifier) : std::nullopt;
+            return conditional || breaksOut(node, label ? nameKey(label->text) : std::string(), true);
+        }
+        case MatchExpr:
+        {
+            bool arms = false;
+            for (const SyntaxNodeView& part : parts)
+            {
+                if (part.kind() != MatchArm)
+                {
+                    continue;
+                }
+                const std::vector<SyntaxNodeView> arm = part.nodes();
+                if (arm.size() < 2 || completes(arm.back()))
+                {
+                    return true;
+                }
+                arms = true;
+            }
+            return !arms;
+        }
+        case ExprStmt:
+        case DiscardStmt:
+        case BindingStmt:
+        case AssignStmt:
+        case RegionStmt:
+        case ThroughStmt:
+        case UnsafeStmt:
+        case TogetherStmt:
+            return !diverging.contains(node.offset()) && all(parts.begin());
+        case DeferStmt:
+        case FunctionExpr:
+            return true;
+        default:
+            return !diverging.contains(node.offset());
+        }
+    }
+
+    static bool breaksOut(const SyntaxNodeView& node, const std::string& label, bool outermost)
+    {
+        if (node.kind() == BreakStmt)
+        {
+            const std::optional<SyntaxToken> target = node.token(Identifier);
+            return target ? nameKey(target->text) == label : outermost;
+        }
+        if (node.kind() == FunctionExpr)
+        {
+            return false;
+        }
+        const std::vector<SyntaxNodeView> parts = node.nodes();
+        return std::any_of(parts.begin(), parts.end(),
+            [&](const SyntaxNodeView& part) { return breaksOut(part, label, outermost && part.kind() != LoopStmt); });
+    }
+
+    void checkCompletion(const FunctionScope& function, const SyntaxNodeView& body)
+    {
+        const TypePtr result = function.result;
+        if (!result || result->kind == TypeKind::Void || result->kind == TypeKind::Unknown
+            || result->kind == TypeKind::Meta || openComptime > 0 || !completes(body))
+        {
+            return;
+        }
+        report(328, function.nameOffset, function.nameLength,
+            result->kind == TypeKind::Never ? say("`", "`") + function.name
+                    + say("` объявлена `-> никогда`, а выполнение доходит до конца тела",
+                        "` is declared `-> никогда`, but execution reaches the end of its body")
+                                            : say("`", "`") + function.name
+                    + say("` не на всех путях возвращает `", "` does not return `") + show(result)
+                    + say("`: выполнение доходит до конца тела без `возврат`",
+                        "` on every path: execution reaches the end of the body without `возврат`"));
+    }
+
     void checkStatement(const SyntaxNodeView& statement)
     {
         switch (statement.kind())
@@ -1361,19 +1528,36 @@ private:
     void checkAssignment(const SyntaxNodeView& statement)
     {
         const std::vector<SyntaxNodeView> parts = statement.nodes();
-        if (parts.size() < 2)
+        const std::vector<SyntaxToken> operators = statement.tokens();
+        if (parts.size() < 2 || operators.empty())
         {
             return;
         }
         const SyntaxNodeView target = parts.front();
-        const bool plain = statement.hasToken(Eq);
+        const SyntaxKind operation = operators.front().kind;
+        const bool plain = operation == Eq;
+        if (!assignable(target, plain))
+        {
+            reportNode(329, target,
+                say("присваивать можно только месту: переменной, полю, элементу или `*ссылке`",
+                    "only a place can be assigned: a variable, a field, an element or `*reference`"));
+            infer(parts[1], unknownType());
+            return;
+        }
         if (target.kind() == NameExpr && target.token(Identifier))
         {
             const std::string key = nameKey(target.token(Identifier)->text);
             if (const LocalInfo* existing = local(key))
             {
                 const TypePtr type = existing->type;
-                infer(parts[1], type);
+                if (plain)
+                {
+                    expectCompatible(infer(parts[1], type), type, parts[1], SyntaxNodeView());
+                }
+                else
+                {
+                    checkCompound(type, operation, parts[1], statement);
+                }
                 return;
             }
             const TypePtr value = infer(parts[1], unknownType());
@@ -1383,13 +1567,67 @@ private:
             }
             return;
         }
-        const TypePtr value = infer(parts[1], unknownType());
         if (!plain)
         {
-            infer(target, unknownType());
+            checkCompound(infer(target, unknownType()), operation, parts[1], statement);
             return;
         }
-        destructure(target, value);
+        if (target.kind() == TupleExpr || target.kind() == CallExpr || target.kind() == CompoundLiteral)
+        {
+            destructure(target, infer(parts[1], unknownType()));
+            return;
+        }
+        if (target.kind() == Placeholder)
+        {
+            infer(parts[1], unknownType());
+            return;
+        }
+        const TypePtr type = infer(target, unknownType());
+        expectCompatible(infer(parts[1], type), type, parts[1], SyntaxNodeView());
+    }
+
+    static SyntaxKind compoundBase(SyntaxKind kind)
+    {
+        switch (kind)
+        {
+        case PlusEq:
+            return Plus;
+        case MinusEq:
+            return Minus;
+        case StarEq:
+            return Star;
+        case SlashEq:
+            return Slash;
+        case PercentEq:
+            return Percent;
+        case PlusPercentEq:
+            return PlusPercent;
+        case MinusPercentEq:
+            return MinusPercent;
+        case StarPercentEq:
+            return StarPercent;
+        case ShlEq:
+            return Shl;
+        case ShrEq:
+            return Shr;
+        case AmpEq:
+            return Amp;
+        case BitOrEq:
+            return KwBitOr;
+        case BitXorEq:
+            return KwBitXor;
+        default:
+            return kind;
+        }
+    }
+
+    void checkCompound(
+        const TypePtr& target, SyntaxKind operation, const SyntaxNodeView& value, const SyntaxNodeView& statement)
+    {
+        const TypePtr anchor = valueOf(target);
+        const TypePtr result =
+            combine(target, compoundBase(operation), value, isNumeric(anchor) ? anchor : unknownType(), statement);
+        expectCompatible(result, anchor, value, SyntaxNodeView());
     }
 
     void destructure(const SyntaxNodeView& target, const TypePtr& value)
@@ -1399,7 +1637,11 @@ private:
         case NameExpr:
             if (const std::optional<SyntaxToken> name = target.token(Identifier))
             {
-                if (local(nameKey(name->text)) == nullptr)
+                if (const LocalInfo* existing = local(nameKey(name->text)))
+                {
+                    expectCompatible(value, existing->type, target, SyntaxNodeView());
+                }
+                else
                 {
                     bind(*name, settled(value));
                 }
@@ -1503,6 +1745,10 @@ private:
     {
         for (const SyntaxNodeView& child : statement.nodes())
         {
+            if (child.kind() == MatchExpr)
+            {
+                discarded.insert(child.offset());
+            }
             const TypePtr type = infer(child, unknownType());
             if (!isCallExpression(child) || !isKnown(type) || type->kind == TypeKind::Void
                 || type->kind == TypeKind::Never)
@@ -1526,6 +1772,10 @@ private:
         {
             return;
         }
+        if (parts.front().kind() == MatchExpr)
+        {
+            discarded.insert(parts.front().offset());
+        }
         const TypePtr type = infer(parts.front(), unknownType());
         if (!type || type->kind != TypeKind::Void)
         {
@@ -1546,18 +1796,23 @@ private:
     void checkReturn(const SyntaxNodeView& statement)
     {
         const std::vector<SyntaxNodeView> parts = statement.nodes();
-        if (parts.empty() || functions.empty())
+        if (functions.empty())
         {
             return;
         }
         const FunctionScope& function = functions.back();
-        const TypePtr value = infer(parts.front(), function.result);
-        if (!function.resultNode && !function.checkResult)
+        const std::string note =
+            function.resultNode ? say("тип результата объявлен здесь", "the result type is declared here") : "";
+        if (parts.empty())
         {
+            if (concrete(function.result) && function.result->kind != TypeKind::Void)
+            {
+                expectCompatible(builtinType("пусто"), function.result, statement, function.resultNode, note);
+            }
             return;
         }
-        expectCompatible(value, function.result, parts.front(), function.resultNode,
-            function.resultNode ? say("тип результата объявлен здесь", "the result type is declared here") : "");
+        const TypePtr value = infer(parts.front(), function.result);
+        expectCompatible(value, function.result, parts.front(), function.resultNode, note);
     }
 
     static bool opaque(const TypePtr& type)
@@ -1611,6 +1866,9 @@ private:
         case TypeKind::Array:
         case TypeKind::Tuple:
         case TypeKind::Function:
+        case TypeKind::Vector:
+        case TypeKind::Pointer:
+        case TypeKind::Void:
             return true;
         case TypeKind::Named:
             return type->builtin.empty();
@@ -1686,6 +1944,10 @@ private:
         if (actualParameter || expectedParameter)
         {
             return containsOpaque(actualParameter ? expected : actual);
+        }
+        if (expected->kind == TypeKind::Never)
+        {
+            return false;
         }
         if (actual->kind == TypeKind::LiteralInteger)
         {
@@ -1820,7 +2082,8 @@ private:
     {
         if (const std::optional<bool> decided = comptimeDecision(statement))
         {
-            infer(statement.child(0), builtinType("бул"));
+            decisions[statement.offset()] = *decided;
+            expectCondition(statement.child(0));
             const SyntaxNodeView chosen = *decided ? statement.child(1) : statement.child(2);
             if (chosen && chosen.kind() == IfStmt)
             {
@@ -1869,7 +2132,7 @@ private:
             }
             else
             {
-                infer(child, builtinType("бул"));
+                expectCondition(child);
             }
         }
         scopes.pop_back();
@@ -1949,7 +2212,7 @@ private:
             }
             else
             {
-                infer(child, builtinType("бул"));
+                expectCondition(child);
             }
         });
         scopes.pop_back();
@@ -2442,6 +2705,16 @@ private:
 
     TypePtr infer(const SyntaxNodeView& node, const TypePtr& expected)
     {
+        TypePtr type = inferExpression(node, expected);
+        if (type && type->kind == TypeKind::Never)
+        {
+            diverging.insert(node.offset());
+        }
+        return type;
+    }
+
+    TypePtr inferExpression(const SyntaxNodeView& node, const TypePtr& expected)
+    {
         switch (node.kind())
         {
         case Literal:
@@ -2462,10 +2735,15 @@ private:
             return builtinType("бул");
         case LogicalExpr:
         case NotExpr:
+            for (const SyntaxNodeView& child : node.nodes())
+            {
+                expectCondition(child);
+            }
+            return builtinType("бул");
         case MembershipExpr:
             for (const SyntaxNodeView& child : node.nodes())
             {
-                infer(child, builtinType("бул"));
+                infer(child, unknownType());
             }
             return builtinType("бул");
         case IsExpr:
@@ -2486,8 +2764,10 @@ private:
             const std::vector<SyntaxNodeView> parts = node.nodes();
             if (parts.size() >= 2)
             {
-                infer(parts.front(), unknownType());
-                return resolveType(parts.back(), typeContext);
+                const TypePtr source = infer(parts.front(), unknownType());
+                const TypePtr target = resolveType(parts.back(), typeContext);
+                checkCast(source, target, node);
+                return target;
             }
             return unknownType();
         }
@@ -2512,15 +2792,7 @@ private:
             return parts.empty() ? unknownType() : infer(parts.front(), expected);
         }
         case TupleExpr:
-        {
-            auto tuple = std::make_shared<Type>();
-            tuple->kind = TypeKind::Tuple;
-            for (const SyntaxNodeView& element : node.nodes())
-            {
-                tuple->arguments.push_back(settled(infer(element, unknownType())));
-            }
-            return tuple;
-        }
+            return inferTuple(node, expected);
         case CompoundLiteral:
             return inferLiteral(node);
         case MatchExpr:
@@ -2528,23 +2800,7 @@ private:
         case FunctionExpr:
             return inferClosure(node, expected);
         case RangeExpr:
-        {
-            TypePtr element = unknownType();
-            for (const SyntaxNodeView& child : node.nodes())
-            {
-                const TypePtr type = infer(child, unknownType());
-                if (element->kind == TypeKind::Unknown || element->kind == TypeKind::LiteralInteger)
-                {
-                    element = type;
-                }
-            }
-            const Entry* range = declarations.lookup(&module, "Диапазон");
-            if (range != nullptr && range->kind == EntryKind::Type)
-            {
-                return namedType(range->type, {settled(element)});
-            }
-            return unknownType();
-        }
+            return inferRange(node);
         default:
             for (const SyntaxNodeView& child : node.nodes())
             {
@@ -2559,6 +2815,77 @@ private:
             }
             return unknownType();
         }
+    }
+
+    TypePtr inferTuple(const SyntaxNodeView& node, const TypePtr& expected)
+    {
+        TypePtr wanted = stripReferences(expected);
+        if (wanted && wanted->kind == TypeKind::Optional)
+        {
+            wanted = stripReferences(wanted->inner);
+        }
+        const std::vector<SyntaxNodeView> elements = node.nodes();
+        const bool shaped = wanted && wanted->kind == TypeKind::Tuple && wanted->arguments.size() == elements.size();
+        auto tuple = std::make_shared<Type>();
+        tuple->kind = TypeKind::Tuple;
+        for (size_t index = 0; index < elements.size(); ++index)
+        {
+            const TypePtr hint = shaped ? wanted->arguments[index] : unknownType();
+            const TypePtr actual = infer(elements[index], hint);
+            const bool adopted = shaped && literalKind(actual) && compatible(actual, hint);
+            tuple->arguments.push_back(adopted ? hint : settled(actual));
+        }
+        return tuple;
+    }
+
+    TypePtr inferRange(const SyntaxNodeView& node)
+    {
+        TypePtr element = unknownType();
+        for (const SyntaxNodeView& child : node.nodes())
+        {
+            const TypePtr type = infer(child, isNumeric(element) ? element : unknownType());
+            const TypePtr value = valueOf(type);
+            expectInteger(value, child);
+            if (isNumeric(element) && isNumeric(value) && element->builtin != value->builtin)
+            {
+                reportConversion(element, value, child);
+            }
+            else if (element->kind == TypeKind::Unknown || element->kind == TypeKind::LiteralInteger)
+            {
+                element = value ? value : unknownType();
+            }
+        }
+        const Entry* range = declarations.lookup(&module, "Диапазон");
+        if (range == nullptr || range->kind != EntryKind::Type)
+        {
+            return unknownType();
+        }
+        const bool full = node.nodes().empty();
+        return namedType(range->type, {full ? builtinType("разм") : settled(element)});
+    }
+
+    void checkCast(const TypePtr& source, const TypePtr& target, const SyntaxNodeView& node)
+    {
+        const TypePtr from = valueOf(source);
+        const TypePtr to = refined(target);
+        if (!concrete(from) || !concrete(to) || sameType(from, to))
+        {
+            return;
+        }
+        const bool scalarSource = integerKind(from) || from->kind == TypeKind::Float
+            || from->kind == TypeKind::LiteralFloat || from->kind == TypeKind::Char || from->kind == TypeKind::Bool;
+        const bool address = source && (source->kind == TypeKind::Reference || source->kind == TypeKind::Pointer);
+        if ((isNumeric(to) && scalarSource)
+            || (to->kind == TypeKind::Char && (integerKind(from) || from->kind == TypeKind::Char))
+            || (to->kind == TypeKind::Pointer && (address || integerKind(from)))
+            || (from->kind == TypeKind::Pointer && integerKind(to)))
+        {
+            return;
+        }
+        reportNode(326, node,
+            say("`как` из `", "`как` from `") + show(from) + say("` в `", "` to `") + show(to)
+                + say("` не определено: приводят числа, `сим` и `бул` в числа, целые в `сим`",
+                    "` is not defined: numbers, `сим` and `бул` convert to numbers, integers to `сим`"));
     }
 
     TypePtr literalType(const SyntaxNodeView& node, const TypePtr& expected)
@@ -3497,40 +3824,115 @@ private:
             return unknownType();
         }
         const std::vector<SyntaxToken> operators = node.tokens();
-        const bool shift = node.hasToken(Shl) || node.hasToken(Shr);
         const TypePtr hint = expected && isNumeric(expected) ? expected : unknownType();
         TypePtr left = infer(operands.front(), hint);
         for (size_t index = 1; index < operands.size(); ++index)
         {
             const SyntaxKind kind = index - 1 < operators.size() ? operators[index - 1].kind : Plus;
-            if (const std::optional<TypePtr> applied = applyOperator(left, kind, operands[index], node))
-            {
-                left = *applied;
-                continue;
-            }
-            const TypePtr anchor = isNumeric(left) ? left : hint;
-            const TypePtr stripped = stripReferences(left);
-            if (stripped && !operatorTrait(kind).empty() && concrete(stripped) && !isNumeric(stripped)
-                && stripped->kind != TypeKind::LiteralInteger && stripped->kind != TypeKind::LiteralFloat
-                && stripped->kind != TypeKind::Vector)
-            {
-                reportMissingTrait(stripped, operatorSign(kind), operatorTrait(kind), node);
-            }
-            const TypePtr right = infer(operands[index], shift ? unknownType() : anchor);
-            if (!shift && isNumeric(left) && isNumeric(right) && left->builtin != right->builtin)
-            {
-                reportConversion(left, right, operands[index]);
-            }
-            if (left->kind == TypeKind::LiteralInteger || left->kind == TypeKind::LiteralFloat)
-            {
-                left = right;
-            }
-            else if (!isNumeric(left))
-            {
-                left = unknownType();
-            }
+            left = combine(left, kind, operands[index], hint, node);
         }
         return left;
+    }
+
+    static bool integerOperator(SyntaxKind kind)
+    {
+        return kind == Amp || kind == KwBitOr || kind == KwBitXor || kind == PlusPercent || kind == MinusPercent
+            || kind == StarPercent;
+    }
+
+    TypePtr combine(const TypePtr& left, SyntaxKind kind, const SyntaxNodeView& operand, const TypePtr& hint,
+        const SyntaxNodeView& node)
+    {
+        if (const std::optional<TypePtr> applied = applyOperator(left, kind, operand, node))
+        {
+            return *applied;
+        }
+        const TypePtr first = valueOf(left);
+        if (kind == PlusQuestion || kind == MinusQuestion || kind == StarQuestion)
+        {
+            return checkedArithmetic(first, kind, operand, hint);
+        }
+        if (first && first->kind == TypeKind::Vector)
+        {
+            return vectorArithmetic(first, kind, operand);
+        }
+        const bool shift = kind == Shl || kind == Shr;
+        if (first && concrete(first) && !isNumeric(first) && !literalKind(first))
+        {
+            reportMissingTrait(first, operatorSign(kind), operatorTrait(kind), node);
+            if (operatorTrait(kind).empty())
+            {
+                expectInteger(first, node);
+            }
+        }
+        const TypePtr anchor = isNumeric(first) ? first : hint;
+        const TypePtr second = valueOf(infer(operand, shift ? unknownType() : anchor));
+        if (second && second->kind == TypeKind::Vector && !shift && (isNumeric(first) || literalKind(first)))
+        {
+            expectCompatible(first, second->inner, node, SyntaxNodeView());
+            return second;
+        }
+        if (shift || integerOperator(kind))
+        {
+            expectInteger(first, node);
+            expectInteger(second, operand);
+        }
+        if (!shift && isNumeric(first) && isNumeric(second) && first->builtin != second->builtin)
+        {
+            reportConversion(first, second, operand);
+        }
+        else if (!shift && (isNumeric(first) || literalKind(first)) && concrete(second)
+            && ((!isNumeric(second) && !literalKind(second)) || fractionalIntoInteger(first, second)))
+        {
+            expectCompatible(second, first, operand, SyntaxNodeView());
+        }
+        if (literalKind(first))
+        {
+            return shift ? first : second;
+        }
+        return isNumeric(first) ? first : unknownType();
+    }
+
+    static bool fractionalIntoInteger(const TypePtr& first, const TypePtr& second)
+    {
+        return first && second
+            && ((first->kind == TypeKind::Integer && second->kind == TypeKind::LiteralFloat)
+                || (first->kind == TypeKind::LiteralFloat && second->kind == TypeKind::Integer));
+    }
+
+    TypePtr checkedArithmetic(const TypePtr& first, SyntaxKind kind, const SyntaxNodeView& operand, const TypePtr& hint)
+    {
+        const auto unwrapped = [&](const TypePtr& type)
+        { return type && type->kind == TypeKind::Optional ? valueOf(type->inner) : type; };
+        const TypePtr left = unwrapped(first);
+        const TypePtr right = unwrapped(valueOf(infer(operand, isNumeric(left) ? left : hint)));
+        (void)kind;
+        expectInteger(left, operand);
+        expectInteger(right, operand);
+        if (isNumeric(left) && isNumeric(right) && left->builtin != right->builtin)
+        {
+            reportConversion(left, right, operand);
+        }
+        const TypePtr value = isNumeric(left) ? left : right;
+        return optionalOf(settled(value));
+    }
+
+    TypePtr vectorArithmetic(const TypePtr& vector, SyntaxKind kind, const SyntaxNodeView& operand)
+    {
+        const TypePtr right = valueOf(infer(operand, vector->inner));
+        if (right && right->kind == TypeKind::Vector)
+        {
+            expectCompatible(right, vector, operand, SyntaxNodeView());
+        }
+        else if (kind == Star || kind == Slash)
+        {
+            expectCompatible(right, vector->inner, operand, SyntaxNodeView());
+        }
+        else
+        {
+            expectCompatible(right, vector, operand, SyntaxNodeView());
+        }
+        return vector;
     }
 
     void reportConversion(const TypePtr& left, const TypePtr& right, const SyntaxNodeView& operand)
@@ -3550,10 +3952,16 @@ private:
             return;
         }
         const TypePtr left = infer(operands[0], unknownType());
-        const TypePtr right = infer(operands[1], isNumeric(left) ? left : unknownType());
-        if (isNumeric(left) && isNumeric(right) && left->builtin != right->builtin)
+        const TypePtr first = valueOf(left);
+        const TypePtr right = infer(operands[1], literalKind(first) ? unknownType() : first);
+        const TypePtr second = valueOf(right);
+        if (isNumeric(first) && isNumeric(second) && first->builtin != second->builtin)
         {
-            reportConversion(left, right, operands[1]);
+            reportConversion(first, second, operands[1]);
+        }
+        else if (concrete(first) && concrete(second) && !compatible(second, first) && !compatible(first, second))
+        {
+            expectCompatible(second, first, operands[1], SyntaxNodeView());
         }
         const TypePtr receiver = refined(stripReferences(left));
         const std::vector<SyntaxToken> operators = node.tokens();
@@ -3603,6 +4011,12 @@ private:
             return inner && (inner->kind == TypeKind::Reference || inner->kind == TypeKind::Pointer) ? inner->inner
                                                                                                      : unknownType();
         }
+        if (node.hasToken(KwBitNot))
+        {
+            const TypePtr value = infer(operand, expected);
+            expectInteger(value, operand);
+            return valueOf(value);
+        }
         return infer(operand, expected);
     }
 
@@ -3610,7 +4024,7 @@ private:
     {
         const TypePtr receiver = refined(stripReferences(value));
         if (!receiver || isNumeric(receiver) || receiver->kind == TypeKind::LiteralInteger
-            || receiver->kind == TypeKind::LiteralFloat)
+            || receiver->kind == TypeKind::LiteralFloat || receiver->kind == TypeKind::Vector)
         {
             return value;
         }
@@ -3715,7 +4129,23 @@ private:
             return unknownType();
         }
         const TypePtr receiver = stripReferences(infer(parts[0], unknownType()));
-        const TypePtr index = infer(parts[1], unknownType());
+        const bool builtinSequence =
+            receiver && (receiver->kind == TypeKind::Slice || receiver->kind == TypeKind::Array);
+        if (builtinSequence && parts[1].kind() == RangeExpr)
+        {
+            for (const SyntaxNodeView& bound : parts[1].nodes())
+            {
+                expectInteger(infer(bound, builtinType("разм")), bound);
+            }
+        }
+        else if (builtinSequence)
+        {
+            expectInteger(infer(parts[1], builtinType("разм")), parts[1]);
+        }
+        else
+        {
+            infer(parts[1], unknownType());
+        }
         if (receiver && receiver->kind == TypeKind::Str)
         {
             const std::string base = text(parts[0]);
@@ -3755,7 +4185,6 @@ private:
         {
             reportMissingTrait(owner, "[]", "Индексация", node);
         }
-        (void)index;
         return unknownType();
     }
 
@@ -3778,20 +4207,135 @@ private:
             }
             return type;
         }
-        for (size_t index = 1; index < parts.size(); ++index)
+        const std::vector<SyntaxNodeView> elements(parts.begin() + 1, parts.end());
+        if (type && type->kind == TypeKind::Vector)
         {
-            const SyntaxNodeView& element = parts[index];
+            checkVectorLiteral(node, type, elements);
+        }
+        else if (type && type->kind == TypeKind::Named && type->decl->kind == DeclKind::Struct && type->builtin.empty())
+        {
+            checkStructLiteral(node, type, elements);
+        }
+        else
+        {
+            for (const SyntaxNodeView& element : elements)
+            {
+                for (const SyntaxNodeView& value : element.nodes())
+                {
+                    infer(value, unknownType());
+                }
+            }
+        }
+        return type;
+    }
+
+    void checkVectorLiteral(
+        const SyntaxNodeView& node, const TypePtr& type, const std::vector<SyntaxNodeView>& elements)
+    {
+        size_t count = 0;
+        for (const SyntaxNodeView& element : elements)
+        {
+            for (const SyntaxNodeView& value : element.nodes())
+            {
+                expectCompatible(infer(value, type->inner), type->inner, value, SyntaxNodeView());
+                ++count;
+            }
+        }
+        const bool sized = !type->builtin.empty()
+            && std::all_of(type->builtin.begin(), type->builtin.end(), [](char c) { return c >= '0' && c <= '9'; });
+        if (sized && count != static_cast<size_t>(std::stoul(type->builtin)))
+        {
+            reportNode(327, node,
+                say("у `", "`") + show(type) + say("` компонент: ", "` has ") + type->builtin
+                    + say(", а значений: ", " component(s), but ") + std::to_string(count)
+                    + say("", " value(s) were given"));
+        }
+    }
+
+    void checkStructLiteral(
+        const SyntaxNodeView& node, const TypePtr& type, const std::vector<SyntaxNodeView>& elements)
+    {
+        const std::vector<FieldDecl>& fields = type->decl->fields;
+        const auto indexOf = [&](const std::string& key) -> std::optional<size_t>
+        {
+            for (size_t index = 0; index < fields.size(); ++index)
+            {
+                if (fields[index].key == key)
+                {
+                    return index;
+                }
+            }
+            return std::nullopt;
+        };
+        std::vector<bool> given(fields.size());
+        size_t positional = 0;
+        bool complete = true;
+        for (const SyntaxNodeView& element : elements)
+        {
             const std::vector<SyntaxNodeView> values = element.nodes();
-            if (values.empty())
+            if (element.kind() != LiteralElement || values.empty())
             {
                 continue;
             }
             const std::optional<SyntaxToken> label = element.token(Identifier);
-            const std::optional<SyntaxToken> fieldName = label ? label : values.front().token(Identifier);
-            const TypePtr expected = fieldName ? fieldOf(type, *fieldName, false) : unknownType();
+            const std::optional<SyntaxToken> shorthand =
+                !label && values.front().kind() == NameExpr ? values.front().token(Identifier) : std::nullopt;
+            std::optional<size_t> target;
+            if (label || shorthand)
+            {
+                target = indexOf(nameKey((label ? label : shorthand)->text));
+            }
+            if (label && !target)
+            {
+                report(320, label->offset, static_cast<uint32_t>(label->text.size()),
+                    say("у типа `", "type `") + show(type) + say("` нет поля `", "` has no field `")
+                        + normalizedName(label->text) + "`");
+                complete = false;
+            }
+            if (!label && !target)
+            {
+                while (positional < fields.size() && given[positional])
+                {
+                    ++positional;
+                }
+                if (positional < fields.size())
+                {
+                    target = positional;
+                }
+                else
+                {
+                    reportNode(327, element,
+                        say("в литерале `", "the `") + type->decl->display
+                            + say("` значений больше, чем полей", "` literal has more values than fields"));
+                }
+            }
+            if (target && given[*target])
+            {
+                reportNode(327, element,
+                    say("поле `", "field `") + fields[*target].display + say("` задано дважды", "` is given twice"));
+            }
+            TypePtr expected = unknownType();
+            if (target)
+            {
+                given[*target] = true;
+                expected = resolveType(fields[*target].type, contextFor(type));
+            }
             expectCompatible(infer(values.front(), expected), expected, values.front(), SyntaxNodeView());
         }
-        return type;
+        std::string missing;
+        for (size_t index = 0; index < fields.size(); ++index)
+        {
+            if (!given[index])
+            {
+                missing += (missing.empty() ? "`" : ", `") + fields[index].display + "`";
+            }
+        }
+        if (complete && !missing.empty())
+        {
+            reportNode(327, node,
+                say("в литерале `", "the `") + type->decl->display
+                    + say("` не заданы поля ", "` literal misses fields ") + missing);
+        }
     }
 
     TypePtr inferMatch(const SyntaxNodeView& node, const TypePtr& expected)
@@ -3799,6 +4343,25 @@ private:
         const std::vector<SyntaxNodeView> parts = node.nodes();
         TypePtr scrutinee = unknownType();
         TypePtr result = expected && isKnown(expected) ? expected : unknownType();
+        const bool used = !discarded.contains(node.offset());
+        std::vector<std::pair<SyntaxNodeView, TypePtr>> yielded;
+        const auto yield = [&](const SyntaxNodeView& value)
+        {
+            if (value.kind() == MatchExpr && !used)
+            {
+                discarded.insert(value.offset());
+            }
+            const TypePtr type = infer(value, result);
+            yielded.emplace_back(value, type);
+            if (type->kind == TypeKind::Never || !isKnown(type))
+            {
+                return;
+            }
+            if (!isKnown(result) || (literalKind(result) && !literalKind(type) && compatible(result, type)))
+            {
+                result = type;
+            }
+        };
         for (const SyntaxNodeView& part : parts)
         {
             if (part.kind() != MatchArm)
@@ -3820,23 +4383,15 @@ private:
                 }
                 else if (arm[index].kind() == ExprStmt && index + 1 == arm.size() && !arm[index].nodes().empty())
                 {
-                    const TypePtr value = infer(arm[index].nodes().front(), result);
-                    if (!isKnown(result) && isKnown(value) && value->kind != TypeKind::Never)
-                    {
-                        result = settled(value);
-                    }
+                    yield(arm[index].nodes().front());
                 }
                 else if (index + 1 == arm.size() && isExpressionKind(arm[index]))
                 {
-                    const TypePtr value = infer(arm[index], result);
-                    if (!isKnown(result) && isKnown(value) && value->kind != TypeKind::Never)
-                    {
-                        result = settled(value);
-                    }
+                    yield(arm[index]);
                 }
                 else if (isExpressionKind(arm[index]))
                 {
-                    infer(arm[index], builtinType("бул"));
+                    expectCondition(arm[index]);
                 }
                 else
                 {
@@ -3846,6 +4401,14 @@ private:
             scopes.pop_back();
         }
         checkCoverageOf(node, scrutinee);
+        result = settled(result);
+        if (used)
+        {
+            for (const auto& [value, type] : yielded)
+            {
+                expectCompatible(type, result, value, SyntaxNodeView());
+            }
+        }
         return result;
     }
 
@@ -4233,6 +4796,9 @@ private:
     std::map<const FunctionInfo*, std::set<std::pair<uint16_t, uint32_t>>> bases;
     std::set<std::pair<uint16_t, uint32_t>> reported;
     std::map<uint32_t, TypePtr> constantTypes;
+    std::set<uint32_t> discarded;
+    std::set<uint32_t> diverging;
+    std::map<uint32_t, bool> decisions;
     std::deque<FunctionInfo> traitFunctionStore;
     std::map<uint32_t, const FunctionInfo*> traitFunctions;
 };

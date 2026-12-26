@@ -1239,7 +1239,9 @@ private:
             {
                 if (!iteration || child.kind() == Block)
                 {
+                    loopDepth += child.kind() == Block ? 1 : 0;
                     visit(child);
+                    loopDepth -= child.kind() == Block ? 1 : 0;
                 }
             }
             if (label)
@@ -1253,6 +1255,16 @@ private:
     {
         visitChildren(node);
         const std::optional<SyntaxToken> label = node.token(Identifier);
+        if (!label && loopDepth == 0)
+        {
+            const bool breaking = node.kind() == BreakStmt;
+            report(214, node.offset(),
+                static_cast<uint32_t>(
+                    breaking ? std::string_view("прервать").size() : std::string_view("продолжить").size()),
+                say(breaking ? "`прервать` вне цикла" : "`продолжить` вне цикла",
+                    breaking ? "`прервать` outside a loop" : "`продолжить` outside a loop"));
+            return;
+        }
         if (!label || std::find(labels.begin(), labels.end(), nameKey(label->text)) != labels.end())
         {
             return;
@@ -1267,6 +1279,8 @@ private:
         const bool hasBody = node.hasToken(FatArrow) || node.node(Block);
         std::vector<std::string> savedLabels = std::move(labels);
         labels.clear();
+        const int savedDepth = loopDepth;
+        loopDepth = 0;
         withScope([&]
         {
             for (const SyntaxNodeView& child : node.nodes())
@@ -1288,6 +1302,7 @@ private:
             }
         });
         labels = std::move(savedLabels);
+        loopDepth = savedDepth;
     }
 
     void pattern(const SyntaxNodeView& node, bool mutableBinding, bool binds)
@@ -1585,6 +1600,7 @@ private:
     std::deque<Local> storage;
     std::vector<std::vector<Local*>> scopes;
     std::vector<std::string> labels;
+    int loopDepth = 0;
     bool typeOnly = false;
     std::string currentConst;
     std::vector<std::string> constOrder;
