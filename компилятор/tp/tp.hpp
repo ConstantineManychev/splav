@@ -47,6 +47,7 @@ enum class Op
     Struct,
     Array,
     Vector,
+    Static,
     Tuple,
     Range,
     Field,

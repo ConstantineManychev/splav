@@ -1,5 +1,6 @@
 add_library(splav_tp STATIC
     builder.cpp
+    constants.cpp
     dump.cpp
     layout.cpp
     validator.cpp

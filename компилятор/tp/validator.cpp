@@ -1,4 +1,5 @@
 #include "tp/validator.hpp"
+#include "tp/constants.hpp"
 
 #include <algorithm>
 #include <map>
@@ -22,10 +23,11 @@ bool complete(const TypePtr& type)
     {
     case TypeKind::Unknown:
     case TypeKind::Parameter:
-    case TypeKind::Meta:
     case TypeKind::LiteralInteger:
     case TypeKind::LiteralFloat:
         return false;
+    case TypeKind::Meta:
+        return true;
     default:
         break;
     }
@@ -184,6 +186,9 @@ private:
         case Op::Try:
             checkTry(node);
             break;
+        case Op::Static:
+            checkStatic(node);
+            return;
         case Op::Literal:
         case Op::PatternLiteral:
             if (!node.literal)
@@ -360,6 +365,21 @@ private:
         for (size_t index = 0; index < function->arguments.size() && index + 1 < node.children.size(); ++index)
         {
             expect(node.children[index + 1], function->arguments[index], "аргумент");
+        }
+    }
+
+    void checkStatic(const Node& node)
+    {
+        const bool slice = node.type->kind == TypeKind::Slice;
+        if (!slice && !isGrowableArray(node.type))
+        {
+            report(node, "данные не массив и не срез");
+            return;
+        }
+        const TypePtr element = slice ? node.type->inner : node.type->arguments.front();
+        for (const Node& child : node.children)
+        {
+            expect(child, element, "элемент данных");
         }
     }
 

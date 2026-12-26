@@ -144,7 +144,10 @@ public:
         const TypeContext context = contextFor(named);
         for (const FieldDecl& field : named->decl->fields)
         {
-            result.push_back(resolveType(field.type, context));
+            const TypePtr resolved = resolveType(field.type, context);
+            const bool meta =
+                resolved->kind == TypeKind::Unknown && field.type.kind() == NameExpr && declaresType(field.type);
+            result.push_back(meta ? makeMeta(unknownType()) : resolved);
         }
         return result;
     }
@@ -1382,6 +1385,12 @@ private:
         {
             context.bounds[type->builtin].push_back(bound);
         }
+    }
+
+    static bool declaresType(const SyntaxNodeView& node)
+    {
+        const std::optional<SyntaxToken> name = node.token(Identifier);
+        return name && nameKey(name->text) == "тип";
     }
 
     TypePtr makeMeta(const TypePtr& inner) const

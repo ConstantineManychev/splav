@@ -38,6 +38,7 @@ constexpr std::array SCALARS = std::to_array<std::pair<std::string_view, Layout>
     {"ц128", {16, 16}},
     {"н128", {16, 16}},
     {"стр", FAT_POINTER},
+    {"тип", FAT_POINTER},
 });
 
 uint64_t roundUp(uint64_t value, uint64_t alignment)

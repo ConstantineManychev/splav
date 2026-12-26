@@ -38,6 +38,7 @@ Layout measure(const TypePtr& type, const NamedLayout& named)
         return builtinLayout("сим").value_or(Layout{});
     case TypeKind::Str:
     case TypeKind::Slice:
+    case TypeKind::Meta:
         return FAT_POINTER;
     case TypeKind::Integer:
     case TypeKind::Float:

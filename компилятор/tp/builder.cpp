@@ -1,4 +1,5 @@
 #include "tp/builder.hpp"
+#include "tp/constants.hpp"
 #include "tp/layout.hpp"
 
 #include "sema/checker.hpp"
@@ -119,6 +120,7 @@ struct ConstantRequest
 {
     SourceModule* module = nullptr;
     SyntaxNodeView item;
+    std::string key;
     std::string name;
 };
 
@@ -140,7 +142,8 @@ class Builder
 {
 public:
     Builder(std::shared_ptr<splav::Program> owner, SourceModule& entry, const EvaluatorFactory& evaluators)
-        : program(std::move(owner)), analysis(std::make_shared<Typer>(*program, entry, evaluators)), typer(*analysis),
+        : factory(evaluators), program(std::move(owner)),
+          analysis(std::make_shared<Typer>(*program, entry, evaluators)), typer(*analysis),
           declarations(typer.declarations())
     {
     }
@@ -259,7 +262,7 @@ private:
         const std::string name = source.name + "::" + key;
         if (constantNames.insert(name).second)
         {
-            pendingConstants.push_back(ConstantRequest{&source, item, name});
+            pendingConstants.push_back(ConstantRequest{&source, item, key, name});
         }
         return name;
     }
@@ -295,11 +298,11 @@ private:
         Constant constant;
         constant.name = request.name;
         constant.module = request.module->name;
-        constant.type = facts.result;
-        frames.push_back(Frame{true, false, {}, {}});
-        constant.value = coerce(expression(initializer), facts.result);
-        settle(constant.value);
-        constant.locals = std::move(scratch.locals);
+        constant.type = settledLiteral(facts.result);
+        const std::optional<ConstantValue> value =
+            evaluatorFor(*request.module).constantOf(request.key, *request.module);
+        constant.value = value ? materialize(*value, constant.type, initializer.offset(), typer)
+                               : error(initializer, "значение `конст` не вычисляется при сборке");
         result.constants.push_back(std::move(constant));
     }
 
@@ -308,6 +311,7 @@ private:
         reset();
         const FunctionInfo& info = *instance.function;
         facts = typer.function(info, instance.bindings);
+        activeBindings = instance.bindings;
         module = info.module;
         Function built;
         built.name = instance.name;
@@ -1112,7 +1116,20 @@ private:
         case CalleeKind::Function:
             break;
         }
+        if (compileTimeCall(*fact))
+        {
+            if (const std::optional<ConstantValue> value = evaluated(node))
+            {
+                return materialize(*value, typeOf(node), node.offset(), typer);
+            }
+        }
         return functionCall(node, *fact, callee, values);
+    }
+
+    static bool compileTimeCall(const CallFact& fact)
+    {
+        return fact.function != nullptr && fact.function->builtin
+            && (fact.function->key == nameKey("компил_инфо") || fact.function->key == nameKey("компил_цель"));
     }
 
     Node functionCall(const SyntaxNodeView& node, const CallFact& fact, const SyntaxNodeView& callee,
@@ -1431,6 +1448,11 @@ private:
         }
         if (node.hasToken(KwComptime))
         {
+            const TypePtr settled = settledLiteral(typeOf(node));
+            if (const std::optional<ConstantValue> value = evaluated(operand))
+            {
+                return materialize(*value, settled, node.offset(), typer);
+            }
             Node inner = expression(operand);
             const TypePtr type = inner.type;
             return wrap(Op::Comptime, type, std::move(inner));
@@ -2618,6 +2640,32 @@ private:
         placeTypes(result.types, shapes);
     }
 
+    struct Evaluation
+    {
+        std::unique_ptr<Declarations> declarations;
+        std::unique_ptr<ComptimeEvaluator> evaluator;
+    };
+
+    ComptimeEvaluator& evaluatorFor(SourceModule& source)
+    {
+        Evaluation& evaluation = evaluations[&source];
+        if (!evaluation.evaluator)
+        {
+            evaluation.declarations = std::make_unique<Declarations>(*program, source);
+            evaluation.evaluator = factory(*program, source, *evaluation.declarations);
+        }
+        return *evaluation.evaluator;
+    }
+
+    std::optional<ConstantValue> evaluated(const SyntaxNodeView& expression)
+    {
+        const std::vector<std::pair<std::string, TypePtr>> bound(activeBindings.begin(), activeBindings.end());
+        return evaluatorFor(*module).valueOf(expression, *module, bound);
+    }
+
+    EvaluatorFactory factory;
+    std::map<SourceModule*, Evaluation> evaluations;
+    Bindings activeBindings;
     std::shared_ptr<splav::Program> program;
     std::shared_ptr<Typer> analysis;
     Typer& typer;
