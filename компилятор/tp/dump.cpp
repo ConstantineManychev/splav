@@ -3,13 +3,113 @@
 #include "sema/declarations.hpp"
 #include "sema/program.hpp"
 
+#include <array>
 #include <string_view>
+#include <utility>
 
 namespace splav::tp
 {
 
 namespace
 {
+
+constexpr std::array OPERATORS = std::to_array<std::pair<Operator, SyntaxKind>>({
+    {Operator::Add, SyntaxKind::Plus},
+    {Operator::Subtract, SyntaxKind::Minus},
+    {Operator::Multiply, SyntaxKind::Star},
+    {Operator::Divide, SyntaxKind::Slash},
+    {Operator::Remainder, SyntaxKind::Percent},
+    {Operator::WrappingAdd, SyntaxKind::PlusPercent},
+    {Operator::WrappingSubtract, SyntaxKind::MinusPercent},
+    {Operator::WrappingMultiply, SyntaxKind::StarPercent},
+    {Operator::CheckedAdd, SyntaxKind::PlusQuestion},
+    {Operator::CheckedSubtract, SyntaxKind::MinusQuestion},
+    {Operator::CheckedMultiply, SyntaxKind::StarQuestion},
+    {Operator::BitAnd, SyntaxKind::Amp},
+    {Operator::BitOr, SyntaxKind::KwBitOr},
+    {Operator::BitXor, SyntaxKind::KwBitXor},
+    {Operator::ShiftLeft, SyntaxKind::Shl},
+    {Operator::ShiftRight, SyntaxKind::Shr},
+    {Operator::Equal, SyntaxKind::EqEq},
+    {Operator::NotEqual, SyntaxKind::NotEq},
+    {Operator::Less, SyntaxKind::Less},
+    {Operator::LessEqual, SyntaxKind::LessEq},
+    {Operator::Greater, SyntaxKind::Greater},
+    {Operator::GreaterEqual, SyntaxKind::GreaterEq},
+});
+
+std::string_view conversionName(Conversion conversion)
+{
+    switch (conversion)
+    {
+    case Conversion::Never:
+        return "никогда";
+    case Conversion::Some:
+        return "есть";
+    case Conversion::ShareReference:
+        return "общая";
+    case Conversion::ShareSlice:
+        return "общий";
+    case Conversion::Dynamic:
+        return "в-дин";
+    case Conversion::Function:
+        return "функция";
+    case Conversion::Reference:
+        return "ссылка";
+    case Conversion::DropSentinel:
+        return "без-нуля";
+    case Conversion::ToPointer:
+        return "в-указатель";
+    case Conversion::Result:
+        return "итог";
+    case Conversion::Unique:
+        return "уник";
+    case Conversion::Pointer:
+        return "указатель";
+    case Conversion::None:
+    case Conversion::Rejected:
+        return {};
+    }
+    return {};
+}
+
+std::string details(const Node& node, const std::vector<Local>& locals)
+{
+    if (node.operation != Operator::None)
+    {
+        return std::string(operatorSpelling(node.operation));
+    }
+    if (node.conversion != Conversion::None && node.conversion != Conversion::Rejected)
+    {
+        return std::string(conversionName(node.conversion));
+    }
+    if (node.op == Op::Closure)
+    {
+        std::string list;
+        for (const uint32_t id : node.captures)
+        {
+            list += (list.empty() ? "" : ", ") + locals[id].name + "%" + std::to_string(id);
+        }
+        return (node.copiesCaptures ? "копия [" : "ссылка [") + list + "]";
+    }
+    if (node.op == Op::Range || node.op == Op::Slice)
+    {
+        std::string bounds = node.lowerBound ? "от" : "";
+        bounds += node.upperBound ? "до" : "";
+        std::string shape = node.inclusive ? "включая" : "";
+        shape += !shape.empty() && !bounds.empty() ? " " : "";
+        return shape + bounds;
+    }
+    if (node.incomplete)
+    {
+        return "неполный";
+    }
+    if (node.guarded)
+    {
+        return "если";
+    }
+    return node.text;
+}
 
 std::string listOf(const std::vector<TypePtr>& types)
 {
@@ -21,12 +121,12 @@ std::string listOf(const std::vector<TypePtr>& types)
     return result;
 }
 
-void dumpNode(const Node& node, size_t depth, std::string& into)
+void dumpNode(const Node& node, const std::vector<Local>& locals, size_t depth, std::string& into)
 {
     into += std::string(depth * 2, ' ') + opName(node.op);
-    if (!node.text.empty())
+    if (const std::string detail = details(node, locals); !detail.empty())
     {
-        into += " " + node.text;
+        into += " " + detail;
     }
     if (node.index != NO_LOCAL)
     {
@@ -48,7 +148,7 @@ void dumpNode(const Node& node, size_t depth, std::string& into)
     into += "\n";
     for (const Node& child : node.children)
     {
-        dumpNode(child, depth + 1, into);
+        dumpNode(child, locals, depth + 1, into);
     }
 }
 
@@ -71,7 +171,10 @@ void dumpFunction(const Function& function, std::string& into)
     }
     into += "функция " + function.name + "(" + parameters + ") -> " + typeName(function.result)
         + (function.regionParameter ? " требует регион" : "") + (function.external ? " внешняя" : "")
-        + (function.test ? " тест" : "") + "\n";
+        + (function.test ? " тест" : "") + (function.approximate ? " приближённо" : "")
+        + (function.noBuiltins ? " без-встроенных" : "")
+        + (function.foreign.empty() ? std::string() : " внеш \"" + function.foreign + "\"")
+        + (function.symbol.empty() ? std::string() : " символ " + function.symbol) + "\n";
     dumpLocals(function.locals, 1, into);
     for (size_t index = 0; index < function.cleanups.size(); ++index)
     {
@@ -80,12 +183,12 @@ void dumpFunction(const Function& function, std::string& into)
             + (cleanup.kind == CleanupKind::Deferred ? " отложенное" : " конец региона") + "\n";
         if (cleanup.kind == CleanupKind::Deferred)
         {
-            dumpNode(cleanup.body, 2, into);
+            dumpNode(cleanup.body, function.locals, 2, into);
         }
     }
     if (!function.external)
     {
-        dumpNode(function.body, 1, into);
+        dumpNode(function.body, function.locals, 1, into);
     }
 }
 
@@ -163,12 +266,36 @@ std::string opName(Op op)
     return std::string(NAMES[static_cast<size_t>(op)]);
 }
 
+Operator operatorOf(SyntaxKind kind)
+{
+    for (const auto& [operation, token] : OPERATORS)
+    {
+        if (token == kind)
+        {
+            return operation;
+        }
+    }
+    return Operator::None;
+}
+
+std::string_view operatorSpelling(Operator operation)
+{
+    for (const auto& [candidate, token] : OPERATORS)
+    {
+        if (candidate == operation)
+        {
+            return fixedText(token);
+        }
+    }
+    return {};
+}
+
 std::string dump(const Program& program)
 {
     std::string result;
     for (const TypeEntry& type : program.types)
     {
-        result += "тип " + type.name + (type.enumeration ? " переч" : " структ") + "\n";
+        result += "тип " + type.name + (type.enumeration ? " переч" : type.columns ? " набор" : " структ") + "\n";
         for (const Field& field : type.fields)
         {
             result += "  " + field.name + ": " + typeName(field.type) + "\n";
@@ -182,7 +309,7 @@ std::string dump(const Program& program)
     {
         result += "конст " + constant.name + ": " + typeName(constant.type) + "\n";
         dumpLocals(constant.locals, 1, result);
-        dumpNode(constant.value, 1, result);
+        dumpNode(constant.value, constant.locals, 1, result);
     }
     for (const Function& function : program.functions)
     {

@@ -1,4 +1,5 @@
 #include "sema/declarations.hpp"
+#include "syntax/literals.hpp"
 
 #include "sema/naming.hpp"
 #include "syntax/lexer.hpp"
@@ -29,6 +30,30 @@ bool requiresRegion(const SyntaxNodeView& signature)
         }
     }
     return false;
+}
+
+std::string attributeText(const SyntaxNodeView& item, std::string_view name)
+{
+    for (const SyntaxNodeView& child : item.nodes())
+    {
+        if (child.kind() != Attribute)
+        {
+            continue;
+        }
+        const std::optional<SyntaxToken> identifier = child.token(Identifier);
+        if (!identifier || nameKey(identifier->text) != name)
+        {
+            continue;
+        }
+        for (const SyntaxNodeView& argument : child.nodes())
+        {
+            if (const std::optional<SyntaxToken> value = argument.firstToken(); value && value->kind == String)
+            {
+                return decodeString(value->text);
+            }
+        }
+    }
+    return {};
 }
 
 bool hasAttribute(const SyntaxNodeView& item, std::string_view name)

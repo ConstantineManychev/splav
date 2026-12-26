@@ -388,4 +388,40 @@ std::optional<SyntaxKind> keywordKind(std::string_view text)
     return std::nullopt;
 }
 
+std::optional<SyntaxKind> compoundOperation(SyntaxKind kind)
+{
+    using enum SyntaxKind;
+    switch (kind)
+    {
+    case PlusEq:
+        return Plus;
+    case MinusEq:
+        return Minus;
+    case StarEq:
+        return Star;
+    case SlashEq:
+        return Slash;
+    case PercentEq:
+        return Percent;
+    case AmpEq:
+        return Amp;
+    case BitOrEq:
+        return KwBitOr;
+    case BitXorEq:
+        return KwBitXor;
+    case ShlEq:
+        return Shl;
+    case ShrEq:
+        return Shr;
+    case PlusPercentEq:
+        return PlusPercent;
+    case MinusPercentEq:
+        return MinusPercent;
+    case StarPercentEq:
+        return StarPercent;
+    default:
+        return std::nullopt;
+    }
+}
+
 }

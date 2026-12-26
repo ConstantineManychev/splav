@@ -2,6 +2,7 @@ add_library(splav_syntax STATIC
     diagnostic.cpp
     green.cpp
     lexer.cpp
+    literals.cpp
     parser.cpp
     syntax_kind.cpp
 )

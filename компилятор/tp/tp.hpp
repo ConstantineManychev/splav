@@ -1,10 +1,14 @@
 #pragma once
 
 #include "sema/types.hpp"
+#include "syntax/syntax_kind.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <variant>
 #include <vector>
 
 namespace splav::tp
@@ -85,6 +89,57 @@ enum class Op
 
 constexpr uint32_t NO_LOCAL = UINT32_MAX;
 
+enum class Operator
+{
+    None,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    WrappingAdd,
+    WrappingSubtract,
+    WrappingMultiply,
+    CheckedAdd,
+    CheckedSubtract,
+    CheckedMultiply,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+};
+
+enum class Conversion
+{
+    None,
+    Never,
+    Some,
+    ShareReference,
+    ShareSlice,
+    Dynamic,
+    Function,
+    Reference,
+    DropSentinel,
+    ToPointer,
+    Result,
+    Unique,
+    Pointer,
+    Rejected,
+};
+
+struct Scalar
+{
+    std::variant<bool, uint64_t, double, std::string> value;
+    bool negative = false;
+};
+
 struct Node
 {
     Op op = Op::Error;
@@ -94,6 +149,18 @@ struct Node
     uint32_t index = NO_LOCAL;
     std::vector<uint32_t> cleanup;
     std::vector<Node> children;
+    Operator operation = Operator::None;
+    Conversion conversion = Conversion::None;
+    std::optional<Scalar> literal;
+    std::optional<Scalar> upper;
+    std::vector<uint32_t> captures;
+    uint32_t wrapper = NO_LOCAL;
+    bool copiesCaptures = false;
+    bool inclusive = false;
+    bool lowerBound = false;
+    bool upperBound = false;
+    bool guarded = false;
+    bool incomplete = false;
 };
 
 struct Local
@@ -123,7 +190,12 @@ struct Function
     TypePtr result;
     bool regionParameter = false;
     bool external = false;
+    bool builtin = false;
     bool test = false;
+    bool approximate = false;
+    bool noBuiltins = false;
+    std::string foreign;
+    std::string symbol;
     std::vector<Local> locals;
     std::vector<Cleanup> cleanups;
     Node body;
@@ -145,6 +217,7 @@ struct TypeEntry
 {
     std::string name;
     bool enumeration = false;
+    bool columns = false;
     std::vector<Field> fields;
     std::vector<Variant> variants;
 };
@@ -168,5 +241,7 @@ struct Program
 
 std::string typeName(const TypePtr& type);
 std::string opName(Op op);
+Operator operatorOf(SyntaxKind kind);
+std::string_view operatorSpelling(Operator operation);
 
 }

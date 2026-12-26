@@ -64,6 +64,7 @@ struct Entry
 
 bool requiresRegion(const SyntaxNodeView& signature);
 bool hasAttribute(const SyntaxNodeView& item, std::string_view name);
+std::string attributeText(const SyntaxNodeView& item, std::string_view name);
 std::string firstLine(std::string_view source, uint32_t offset, uint32_t end);
 
 class Declarations

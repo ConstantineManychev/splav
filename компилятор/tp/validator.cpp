@@ -181,6 +181,16 @@ private:
                 expect(children.front(), (*locals)[node.index].type, "значение привязки");
             }
             return;
+        case Op::Try:
+            checkTry(node);
+            break;
+        case Op::Literal:
+        case Op::PatternLiteral:
+            if (!node.literal)
+            {
+                report(node, "литерал без значения");
+            }
+            break;
         case Op::Local:
             if (node.index >= locals->size())
             {
@@ -353,6 +363,36 @@ private:
         }
     }
 
+    void checkTry(const Node& node)
+    {
+        if (node.children.size() != 1 || result == nullptr)
+        {
+            report(node, "`попытка` без операнда или вне функции");
+            return;
+        }
+        const TypeEntry* source = entryOf(node.children.front().type);
+        const TypeEntry* target = entryOf(result);
+        if (source == nullptr || target == nullptr || source->variants.size() != 2 || target->variants.size() != 2
+            || source->variants[1].payload.size() != 1 || target->variants[1].payload.size() != 1)
+        {
+            report(node, "`попытка` не над `Итог`");
+            return;
+        }
+        const TypePtr failure = source->variants[1].payload.front();
+        const TypePtr expected = target->variants[1].payload.front();
+        if (failure->kind == TypeKind::Never || sameType(failure, expected))
+        {
+            return;
+        }
+        const TypeEntry* wrapper = entryOf(expected);
+        if (wrapper == nullptr || node.wrapper >= wrapper->variants.size()
+            || wrapper->variants[node.wrapper].payload.size() != 1
+            || !sameType(wrapper->variants[node.wrapper].payload.front(), failure))
+        {
+            report(node, "`попытка` не находит вариант для ошибки типа " + typeName(failure));
+        }
+    }
+
     void checkBinary(const Node& node)
     {
         if (node.children.size() != 2)
@@ -362,12 +402,13 @@ private:
         }
         const Node& left = node.children[0];
         const Node& right = node.children[1];
-        if (node.text == "<<" || node.text == ">>")
+        if (node.operation == Operator::ShiftLeft || node.operation == Operator::ShiftRight)
         {
             expect(left, node.type, "операнд сдвига");
             return;
         }
-        if (node.text == "+?" || node.text == "-?" || node.text == "*?")
+        if (node.operation == Operator::CheckedAdd || node.operation == Operator::CheckedSubtract
+            || node.operation == Operator::CheckedMultiply)
         {
             return;
         }
@@ -392,7 +433,7 @@ private:
 
     void checkMatch(const Node& node)
     {
-        if (node.text == "неполный")
+        if (node.incomplete)
         {
             report(node, "`выбор` неполный");
         }

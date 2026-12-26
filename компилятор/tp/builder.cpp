@@ -5,6 +5,7 @@
 #include "sema/naming.hpp"
 #include "sema/syntax_view.hpp"
 #include "syntax/lexer.hpp"
+#include "syntax/literals.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -319,6 +320,15 @@ private:
         built.regionParameter = info.requiresRegion;
         const SyntaxNodeView body = info.item.node(Block);
         built.external = info.builtin || !body;
+        built.builtin = info.builtin;
+        built.approximate = hasAttribute(info.item, nameKey("Приближённо"));
+        built.noBuiltins = hasAttribute(info.item, nameKey("БезВстроенных"));
+        built.symbol = attributeText(info.item, nameKey("Символ"));
+        if (const SyntaxNodeView signature = info.item.node(Signature); signature && signature.hasToken(KwExtern))
+        {
+            const std::optional<SyntaxToken> abi = signature.token(String);
+            built.foreign = abi ? decodeString(abi->text) : std::string();
+        }
         built.test = hasAttribute(info.item, nameKey("Тест"));
         current = &built;
         frames.push_back(Frame{true, false, {}, {}});
@@ -458,9 +468,18 @@ private:
         return node;
     }
 
-    static Node convert(Node node, const TypePtr& type, std::string kind)
+    static Node convert(Node node, const TypePtr& type, Conversion conversion, std::string note = {})
     {
-        return wrap(Op::Convert, type, std::move(node), std::move(kind));
+        Node built = wrap(Op::Convert, type, std::move(node), std::move(note));
+        built.conversion = conversion;
+        return built;
+    }
+
+    static Node dereferenced(const TypePtr& type, Node node, Conversion conversion)
+    {
+        Node built = wrap(Op::Deref, type, std::move(node));
+        built.conversion = conversion;
+        return built;
     }
 
     static Node coerce(Node node, const TypePtr& target)
@@ -473,7 +492,7 @@ private:
         }
         if (from->kind == TypeKind::Never)
         {
-            return convert(std::move(node), target, "никогда");
+            return convert(std::move(node), target, Conversion::Never);
         }
         if (literalKind(from) && (numericLike(target) || literalKind(target)))
         {
@@ -483,7 +502,7 @@ private:
         if (target->kind == TypeKind::Optional && from->kind != TypeKind::Optional
             && !(from->kind == TypeKind::Reference && from->inner->kind == TypeKind::Optional))
         {
-            return convert(coerce(std::move(node), target->inner), target, "есть");
+            return convert(coerce(std::move(node), target->inner), target, Conversion::Some);
         }
         if (from->kind == TypeKind::Reference && target->kind != TypeKind::Reference
             && target->kind != TypeKind::Pointer && copiedThroughReference(from->inner))
@@ -519,7 +538,8 @@ private:
 
     static Node rejected(Node node, const TypePtr& target)
     {
-        Node failed = convert(std::move(node), unknownType(), "нет неявного приведения к " + typeName(target));
+        Node failed = convert(
+            std::move(node), unknownType(), Conversion::Rejected, "нет неявного приведения к " + typeName(target));
         failed.op = Op::Error;
         return failed;
     }
@@ -537,7 +557,7 @@ private:
             }
             if (sameType(left, right))
             {
-                return convert(std::move(node), target, "общая");
+                return convert(std::move(node), target, Conversion::ShareReference);
             }
             if (left->kind == TypeKind::Array && right->kind == TypeKind::Slice)
             {
@@ -545,13 +565,13 @@ private:
             }
             if (isDyn(right))
             {
-                return convert(std::move(node), target, "в-дин");
+                return convert(std::move(node), target, Conversion::Dynamic);
             }
             if (left->kind == TypeKind::Function && right->kind == TypeKind::Function)
             {
-                return convert(std::move(node), target, "функция");
+                return convert(std::move(node), target, Conversion::Function);
             }
-            return convert(std::move(node), target, "ссылка");
+            return convert(std::move(node), target, Conversion::Reference);
         }
         if (from->kind == TypeKind::Slice && target->kind == TypeKind::Slice)
         {
@@ -559,15 +579,16 @@ private:
             {
                 return rejected(std::move(node), target);
             }
-            return convert(std::move(node), target, from->builtin == SENTINEL ? "без-нуля" : "общий");
+            return convert(
+                std::move(node), target, from->builtin == SENTINEL ? Conversion::DropSentinel : Conversion::ShareSlice);
         }
         if (target->kind == TypeKind::Pointer && (from->kind == TypeKind::Reference || from->kind == TypeKind::Pointer))
         {
-            return convert(std::move(node), target, "в-указатель");
+            return convert(std::move(node), target, Conversion::ToPointer);
         }
         if (from->kind == TypeKind::Function && target->kind == TypeKind::Function)
         {
-            return convert(std::move(node), target, "функция");
+            return convert(std::move(node), target, Conversion::Function);
         }
         if (from->kind == TypeKind::Tuple && target->kind == TypeKind::Tuple && node.op == Op::Tuple
             && node.children.size() == target->arguments.size())
@@ -582,7 +603,7 @@ private:
         if (from->kind == TypeKind::Named && target->kind == TypeKind::Named && from->decl == target->decl
             && from->decl->key == RESULT_NAME)
         {
-            return convert(std::move(node), target, "итог");
+            return convert(std::move(node), target, Conversion::Result);
         }
         return rejected(std::move(node), target);
     }
@@ -701,6 +722,51 @@ private:
         }
     }
 
+    static std::optional<Scalar> scalarOf(const SyntaxToken& token)
+    {
+        switch (token.kind)
+        {
+        case Integer:
+            if (const std::optional<uint64_t> magnitude = decodeInteger(token.text))
+            {
+                return Scalar{*magnitude};
+            }
+            return std::nullopt;
+        case Float:
+            return Scalar{decodeFloat(token.text)};
+        case Char:
+            return Scalar{static_cast<uint64_t>(decodeCharacter(token.text))};
+        case Byte:
+            return Scalar{static_cast<uint64_t>(decodeByte(token.text))};
+        case String:
+            return Scalar{decodeString(token.text)};
+        case RawString:
+            return Scalar{decodeRawString(token.text)};
+        case KwTrue:
+            return Scalar{true};
+        case KwFalse:
+            return Scalar{false};
+        default:
+            return std::nullopt;
+        }
+    }
+
+    static std::optional<Scalar> patternScalar(const std::vector<SyntaxToken>& tokens, size_t& position)
+    {
+        const bool negative = position < tokens.size() && tokens[position].kind == Minus;
+        position += negative ? 1 : 0;
+        if (position >= tokens.size())
+        {
+            return std::nullopt;
+        }
+        std::optional<Scalar> scalar = scalarOf(tokens[position++]);
+        if (scalar)
+        {
+            scalar->negative = negative;
+        }
+        return scalar;
+    }
+
     Node literal(const SyntaxNodeView& node)
     {
         std::string text;
@@ -714,7 +780,12 @@ private:
         {
             type = expected->second;
         }
-        return make(Op::Literal, type, node, text);
+        Node built = make(Op::Literal, type, node, text);
+        if (const std::optional<SyntaxToken> token = node.firstToken())
+        {
+            built.literal = scalarOf(*token);
+        }
+        return built;
     }
 
     Node localNode(uint32_t id, const SyntaxNodeView& at)
@@ -860,12 +931,12 @@ private:
         while (isUnique(object.type) && !fieldPosition(object.type, key))
         {
             const TypePtr inner = stripReferences(object.type->arguments.front());
-            object = wrap(Op::Deref, inner, std::move(object), "уник");
+            object = dereferenced(inner, std::move(object), Conversion::Unique);
         }
         if (object.type && object.type->kind == TypeKind::Pointer)
         {
             const TypePtr inner = object.type->inner;
-            object = wrap(Op::Deref, inner, std::move(object), "указатель");
+            object = dereferenced(inner, std::move(object), Conversion::Pointer);
         }
         const TypePtr type = object.type;
         if (!type)
@@ -946,7 +1017,7 @@ private:
         {
             receiver = deref(std::move(receiver));
             const TypePtr inner = stripReferences(receiver.type->arguments.front());
-            receiver = wrap(Op::Deref, inner, std::move(receiver), "уник");
+            receiver = dereferenced(inner, std::move(receiver), Conversion::Unique);
         }
         if (!parameter.hasToken(Amp))
         {
@@ -958,7 +1029,7 @@ private:
             if (receiver.type->mutableAccess && !mutableAccess)
             {
                 const TypePtr shared = referenceTo(receiver.type->inner, false);
-                return convert(std::move(receiver), shared, "общая");
+                return convert(std::move(receiver), shared, Conversion::ShareReference);
             }
             return receiver;
         }
@@ -1125,11 +1196,6 @@ private:
         return built;
     }
 
-    static std::string operatorText(const SyntaxToken& token)
-    {
-        return std::string(token.text);
-    }
-
     Node arithmetic(Node left, const SyntaxToken& operation, Node right, const SyntaxNodeView& node)
     {
         const bool shift = operation.kind == Shl || operation.kind == Shr;
@@ -1154,7 +1220,8 @@ private:
             {
                 right = coerce(std::move(right), optional);
             }
-            Node built = make(Op::Binary, optional, node, operatorText(operation));
+            Node built = make(Op::Binary, optional, node);
+            built.operation = operatorOf(operation.kind);
             built.children.push_back(std::move(left));
             built.children.push_back(std::move(right));
             return built;
@@ -1185,7 +1252,8 @@ private:
         {
             retype(right, builtinType("н32"));
         }
-        Node built = make(Op::Binary, type, node, operatorText(operation));
+        Node built = make(Op::Binary, type, node);
+        built.operation = operatorOf(operation.kind);
         built.children.push_back(std::move(left));
         built.children.push_back(std::move(right));
         return built;
@@ -1281,10 +1349,13 @@ private:
                 {
                     built.type = resultOf(*method);
                 }
-                return wrap(Op::Compare, booleanType(), std::move(built), operatorText(operators.front()));
+                Node compared = wrap(Op::Compare, booleanType(), std::move(built));
+                compared.operation = operatorOf(operators.front().kind);
+                return compared;
             }
         }
-        Node built = make(Op::Compare, booleanType(), node, operatorText(operators.front()));
+        Node built = make(Op::Compare, booleanType(), node);
+        built.operation = operatorOf(operators.front().kind);
         built.children.push_back(std::move(left));
         built.children.push_back(std::move(right));
         return built;
@@ -1354,7 +1425,7 @@ private:
             Node built = wrap(Op::Try, typeOf(node), std::move(attempted));
             built.offset = node.offset();
             built.cleanup = cleanupTo(std::nullopt, true);
-            built.text = wrapping(built.children.front().type);
+            wrapFailure(built);
             return built;
         }
         if (node.hasToken(KwUnsafe))
@@ -1399,31 +1470,32 @@ private:
         return error(node, "неподдержанный префикс");
     }
 
-    std::string wrapping(const TypePtr& source) const
+    void wrapFailure(Node& attempt)
     {
+        const TypePtr source = attempt.children.front().type;
         const TypePtr target = current->result;
         if (!source || !target || source->kind != TypeKind::Named || target->kind != TypeKind::Named
             || source->arguments.size() < 2 || target->arguments.size() < 2)
         {
-            return {};
+            return;
         }
         const TypePtr failure = source->arguments[1];
         const TypePtr wrapped = target->arguments[1];
-        if (sameType(failure, wrapped) || failure->kind == TypeKind::Never)
+        if (sameType(failure, wrapped) || failure->kind == TypeKind::Never || wrapped->kind != TypeKind::Named
+            || wrapped->decl->kind != DeclKind::Enum)
         {
-            return {};
+            return;
         }
-        if (wrapped->kind == TypeKind::Named && wrapped->decl->kind == DeclKind::Enum)
+        const std::vector<std::vector<TypePtr>> payloads = typer.variants(wrapped);
+        for (size_t index = 0; index < payloads.size() && index < wrapped->decl->variants.size(); ++index)
         {
-            for (const VariantDecl& candidate : wrapped->decl->variants)
+            if (payloads[index].size() == 1 && sameType(payloads[index].front(), failure))
             {
-                if (candidate.payload.size() == 1)
-                {
-                    return "обернуть " + candidate.display;
-                }
+                attempt.wrapper = static_cast<uint32_t>(index);
+                attempt.text = "обернуть " + wrapped->decl->variants[index].display;
+                return;
             }
         }
-        return {};
     }
 
     Node reference(const SyntaxNodeView& node)
@@ -1449,7 +1521,7 @@ private:
         retype(node, sizeType());
         if (node.type && !sameType(node.type, sizeType()))
         {
-            Node failed = convert(std::move(node), unknownType(), "индекс не `разм`");
+            Node failed = convert(std::move(node), unknownType(), Conversion::Rejected, "индекс не `разм`");
             failed.op = Op::Error;
             return failed;
         }
@@ -1470,10 +1542,9 @@ private:
         {
             Node built = make(Op::Slice, typeOf(node), node);
             built.children.push_back(std::move(base));
-            built.text = parts[1].hasToken(DotDotEq) ? "включая" : "";
+            built.inclusive = parts[1].hasToken(DotDotEq);
             const std::vector<SyntaxNodeView> bounds = parts[1].nodes();
             bool afterDots = false;
-            std::string shape;
             parts[1].forEachChild([&](const SyntaxNodeView&, const std::optional<SyntaxToken>& token)
             {
                 if (token)
@@ -1482,10 +1553,9 @@ private:
                 }
                 else
                 {
-                    shape += afterDots ? "до" : "от";
+                    (afterDots ? built.upperBound : built.lowerBound) = true;
                 }
             });
-            built.text += (built.text.empty() ? "" : " ") + shape;
             for (const SyntaxNodeView& bound : bounds)
             {
                 built.children.push_back(toSize(expression(bound)));
@@ -1582,7 +1652,7 @@ private:
         Node built = make(Op::Match, type, node);
         if (facts.partialMatches.contains(nodeKey(node)))
         {
-            built.text = "неполный";
+            built.incomplete = true;
         }
         TypePtr scrutinee = unknownType();
         for (const SyntaxNodeView& part : parts)
@@ -1607,7 +1677,7 @@ private:
                 const bool last = position + 1 == arm.size();
                 if (!last)
                 {
-                    branch.text = "если";
+                    branch.guarded = true;
                     branch.children.push_back(value(piece));
                 }
                 else if (piece.kind() == ExprStmt && !piece.nodes().empty())
@@ -1738,12 +1808,8 @@ private:
         const std::vector<uint32_t> captured = captures.back();
         captures.pop_back();
         boundaries.pop_back();
-        std::string list;
-        for (const uint32_t id : captured)
-        {
-            list += (list.empty() ? "" : ", ") + current->locals[id].name + "%" + std::to_string(id);
-        }
-        built.text = (copy ? "копия " : "ссылка ") + std::string("[") + list + "]";
+        built.captures = captured;
+        built.copiesCaptures = copy;
         return built;
     }
 
@@ -1752,7 +1818,8 @@ private:
         const TypePtr type = typeOf(node);
         const TypePtr element =
             type->kind == TypeKind::Named && !type->arguments.empty() ? type->arguments.front() : sizeType();
-        Node built = make(Op::Range, type, node, node.hasToken(DotDotEq) ? "включая" : "");
+        Node built = make(Op::Range, type, node);
+        built.inclusive = node.hasToken(DotDotEq);
         for (const SyntaxNodeView& bound : node.nodes())
         {
             Node item = value(bound);
@@ -1798,7 +1865,16 @@ private:
             {
                 text += std::string(token.text);
             }
-            return make(Op::PatternLiteral, stripped, node, text);
+            Node built = make(Op::PatternLiteral, stripped, node, text);
+            const std::vector<SyntaxToken> tokens = node.tokens();
+            size_t position = 0;
+            built.literal = patternScalar(tokens, position);
+            if (position < tokens.size() && (tokens[position].kind == DotDot || tokens[position].kind == DotDotEq))
+            {
+                built.inclusive = tokens[position++].kind == DotDotEq;
+                built.upper = patternScalar(tokens, position);
+            }
+            return built;
         }
         case TuplePattern:
         {
@@ -2161,7 +2237,6 @@ private:
         Node source = expression(parts[1]);
         if (!plain)
         {
-            const std::string text(operators.front().text.substr(0, operators.front().text.size() - 1));
             if (const CallFact* fact = operatorAt(parts[1]))
             {
                 std::vector<Node> rest;
@@ -2181,7 +2256,8 @@ private:
             {
                 retype(source, place.type);
             }
-            Node built = make(Op::CompoundAssign, voidType(), node, text);
+            Node built = make(Op::CompoundAssign, voidType(), node);
+            built.operation = operatorOf(compoundOperation(operators.front().kind).value_or(operators.front().kind));
             built.children.push_back(std::move(place));
             built.children.push_back(std::move(source));
             return built;
@@ -2361,7 +2437,9 @@ private:
         if (!source)
         {
             Node built = make(Op::While, voidType(), node, name);
-            built.children.push_back(condition ? value(condition) : make(Op::Literal, booleanType(), node, "да"));
+            Node always = make(Op::Literal, booleanType(), node, "да");
+            always.literal = Scalar{true};
+            built.children.push_back(condition ? value(condition) : std::move(always));
             frames.push_back(Frame{false, true, name, {}});
             built.children.push_back(finishBlock(body));
             return built;
@@ -2509,6 +2587,7 @@ private:
             TypeEntry entry;
             entry.name = typeName(type);
             entry.enumeration = type->decl->kind == DeclKind::Enum;
+            entry.columns = type->decl->node.hasToken(KwSet);
             if (entry.enumeration)
             {
                 const std::vector<std::vector<TypePtr>> payloads = typer.variants(type);

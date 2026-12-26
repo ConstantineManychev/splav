@@ -5,6 +5,7 @@
 #include "support/platform.hpp"
 #include "support/utf8_path.hpp"
 #include "syntax/diagnostic.hpp"
+#include "syntax/literals.hpp"
 #include "unicode/unicode.hpp"
 
 #include <algorithm>
@@ -83,41 +84,6 @@ bool isStatementKind(SyntaxKind kind)
     }
 }
 
-std::optional<SyntaxKind> compoundOperation(SyntaxKind kind)
-{
-    switch (kind)
-    {
-    case PlusEq:
-        return Plus;
-    case MinusEq:
-        return Minus;
-    case StarEq:
-        return Star;
-    case SlashEq:
-        return Slash;
-    case PercentEq:
-        return Percent;
-    case AmpEq:
-        return Amp;
-    case BitOrEq:
-        return KwBitOr;
-    case BitXorEq:
-        return KwBitXor;
-    case ShlEq:
-        return Shl;
-    case ShrEq:
-        return Shr;
-    case PlusPercentEq:
-        return PlusPercent;
-    case MinusPercentEq:
-        return MinusPercent;
-    case StarPercentEq:
-        return StarPercent;
-    default:
-        return std::nullopt;
-    }
-}
-
 bool isAssignmentOperator(SyntaxKind kind)
 {
     return kind == Eq || compoundOperation(kind).has_value();
@@ -126,74 +92,6 @@ bool isAssignmentOperator(SyntaxKind kind)
 bool isComparisonOperator(SyntaxKind kind)
 {
     return kind == EqEq || kind == NotEq || kind == Less || kind == LessEq || kind == Greater || kind == GreaterEq;
-}
-
-std::string decodeEscapes(std::string_view body)
-{
-    std::string text;
-    for (size_t position = 0; position < body.size();)
-    {
-        if (body[position] != '\\' || position + 1 >= body.size())
-        {
-            text += body[position++];
-            continue;
-        }
-        const char kind = body[position + 1];
-        position += 2;
-        switch (kind)
-        {
-        case 'n':
-            text += '\n';
-            break;
-        case 't':
-            text += '\t';
-            break;
-        case 'r':
-            text += '\r';
-            break;
-        case '0':
-            text += '\0';
-            break;
-        case 'u':
-        {
-            const size_t close = body.find('}', position);
-            uint32_t value = 0;
-            std::from_chars(body.data() + position + 1, body.data() + close, value, 16);
-            unicode::appendUtf8(text, static_cast<char32_t>(value));
-            position = close + 1;
-            break;
-        }
-        default:
-            text += kind;
-            break;
-        }
-    }
-    return text;
-}
-
-std::string decodeRawString(std::string_view raw)
-{
-    std::string text;
-    bool first = true;
-    while (!raw.empty())
-    {
-        const size_t end = raw.find('\n');
-        std::string_view line = raw.substr(0, end);
-        raw = end == std::string_view::npos ? std::string_view() : raw.substr(end + 1);
-        const size_t content = line.find_first_not_of(" \t");
-        line = content == std::string_view::npos ? std::string_view() : line.substr(content);
-        if (line.starts_with("\\\\"))
-        {
-            line.remove_prefix(2);
-        }
-        if (!first)
-        {
-            text += '\n';
-        }
-        text += line;
-        first = false;
-    }
-    return text;
 }
 
 std::string valueKindName(const Value& value)
@@ -2441,67 +2339,26 @@ Cell Machine::literalToken(const SyntaxToken& token)
     {
     case SyntaxKind::Integer:
     {
-        std::string digits;
-        for (const char symbol : token.text)
-        {
-            if (symbol != '_')
-            {
-                digits += symbol;
-            }
-        }
-        int base = 10;
-        std::string_view body = digits;
-        if (body.starts_with("0x"))
-        {
-            base = 16;
-            body.remove_prefix(2);
-        }
-        else if (body.starts_with("0b"))
-        {
-            base = 2;
-            body.remove_prefix(2);
-        }
-        uint64_t magnitude = 0;
-        const std::from_chars_result parsed = std::from_chars(body.data(), body.data() + body.size(), magnitude, base);
-        if (parsed.ec != std::errc())
+        const std::optional<uint64_t> magnitude = decodeInteger(token.text);
+        if (!magnitude)
         {
             currentOffset = token.offset;
             panic("целый литерал `" + std::string(token.text) + "` больше 2⁶⁴ − 1");
         }
-        value = integerCell(unsignedInteger(magnitude), Number::Untyped);
+        value = integerCell(unsignedInteger(*magnitude), Number::Untyped);
         break;
     }
     case SyntaxKind::Float:
-    {
-        std::string digits;
-        for (const char symbol : token.text)
-        {
-            if (symbol != '_')
-            {
-                digits += symbol;
-            }
-        }
-        double parsed = 0;
-        std::from_chars(digits.data(), digits.data() + digits.size(), parsed);
-        value = floatCell(parsed, Number::Untyped);
+        value = floatCell(decodeFloat(token.text), Number::Untyped);
         break;
-    }
     case Char:
-    {
-        const std::string decoded = decodeEscapes(token.text.substr(1, token.text.size() - 2));
-        value = charCell(unicode::decodeUtf8(decoded, 0).codePoint);
+        value = charCell(decodeCharacter(token.text));
         break;
-    }
     case Byte:
-    {
-        const size_t quote = token.text.find('\'');
-        const std::string decoded = decodeEscapes(token.text.substr(quote + 1, token.text.size() - quote - 2));
-        value =
-            integerCell(unsignedInteger(static_cast<unsigned char>(decoded.empty() ? 0 : decoded.front())), Number::U8);
+        value = integerCell(unsignedInteger(decodeByte(token.text)), Number::U8);
         break;
-    }
     case String:
-        value = stringCell(decodeEscapes(token.text.substr(1, token.text.size() - 2)));
+        value = stringCell(decodeString(token.text));
         break;
     case RawString:
         value = stringCell(decodeRawString(token.text));

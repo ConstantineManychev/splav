@@ -225,6 +225,7 @@ bool isLiteralToken(SyntaxKind kind);
 bool isToken(SyntaxKind kind);
 std::string_view kindName(SyntaxKind kind);
 std::string_view fixedText(SyntaxKind kind);
+std::optional<SyntaxKind> compoundOperation(SyntaxKind kind);
 std::optional<SyntaxKind> keywordKind(std::string_view text);
 
 }
