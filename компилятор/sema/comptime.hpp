@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sema/constant.hpp"
 #include "sema/declarations.hpp"
 #include "sema/types.hpp"
 
@@ -35,6 +36,9 @@ public:
     virtual std::optional<bool> evaluateCondition(const SyntaxNodeView& condition, Module& module,
         const std::vector<std::pair<std::string, TypePtr>>& bindings = {}) = 0;
     virtual void evaluateValue(const SyntaxNodeView& expression, Module& module) = 0;
+    virtual std::optional<ConstantValue> valueOf(const SyntaxNodeView& expression, Module& module,
+        const std::vector<std::pair<std::string, TypePtr>>& bindings) = 0;
+    virtual std::optional<ConstantValue> constantOf(const std::string& key, Module& owner) = 0;
     virtual std::optional<ComptimeExhaustion> takeExhaustion() = 0;
 };
 

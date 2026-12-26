@@ -1,4 +1,5 @@
 #include "sema/checker.hpp"
+#include "syntax/literals.hpp"
 
 #include "sema/coverage.hpp"
 #include "sema/declarations.hpp"
@@ -335,9 +336,26 @@ private:
         }
     }
 
-    std::string lengthText(const SyntaxNodeView& node, const TypeContext& context) const
+    std::string lengthText(const SyntaxNodeView& node, const TypeContext& context)
     {
-        const SourceModule& owner = context.module != nullptr ? *context.module : module;
+        SourceModule& owner = context.module != nullptr ? *context.module : module;
+        const std::optional<SyntaxToken> token = node.firstToken();
+        if (node.kind() == Literal && token && token->kind == Integer)
+        {
+            if (const std::optional<uint64_t> length = decodeInteger(token->text))
+            {
+                return std::to_string(*length);
+            }
+        }
+        else if (node.kind() != Placeholder && evaluator)
+        {
+            const std::optional<ConstantValue> length = evaluator->valueOf(node, owner, {});
+            reportExhaustion(node);
+            if (length && length->kind == ConstantValue::Kind::Integer && !length->negative)
+            {
+                return std::to_string(length->magnitude);
+            }
+        }
         return firstLine(owner.source, node.offset(), node.end());
     }
 
@@ -5145,14 +5163,7 @@ private:
         TypePtr type = resolveType(parts.front(), typeContext);
         if (parts.front().kind() == ArrayType && type->kind == TypeKind::Array)
         {
-            for (size_t index = 1; index < parts.size(); ++index)
-            {
-                for (const SyntaxNodeView& value : parts[index].nodes())
-                {
-                    expectCompatible(infer(value, type->inner), type->inner, value, SyntaxNodeView());
-                }
-            }
-            return type;
+            return checkArrayLiteral(node, type, {parts.begin() + 1, parts.end()});
         }
         const std::vector<SyntaxNodeView> elements(parts.begin() + 1, parts.end());
         if (type && type->kind == TypeKind::Vector)
@@ -5172,6 +5183,36 @@ private:
                     infer(value, unknownType());
                 }
             }
+        }
+        return type;
+    }
+
+    TypePtr checkArrayLiteral(
+        const SyntaxNodeView& node, const TypePtr& type, const std::vector<SyntaxNodeView>& elements)
+    {
+        size_t count = 0;
+        for (const SyntaxNodeView& element : elements)
+        {
+            for (const SyntaxNodeView& value : element.nodes())
+            {
+                expectCompatible(infer(value, type->inner), type->inner, value, SyntaxNodeView());
+                ++count;
+            }
+        }
+        if (type->builtin.empty())
+        {
+            auto sized = std::make_shared<Type>(*type);
+            sized->builtin = std::to_string(count);
+            return sized;
+        }
+        const bool numeric =
+            std::all_of(type->builtin.begin(), type->builtin.end(), [](char c) { return c >= '0' && c <= '9'; });
+        if (numeric && type->builtin != std::to_string(count))
+        {
+            reportNode(327, node,
+                say("у `", "`") + show(type) + say("` элементов: ", "` has ") + type->builtin
+                    + say(", а значений: ", " element(s), but ") + std::to_string(count)
+                    + say("", " value(s) were given"));
         }
         return type;
     }

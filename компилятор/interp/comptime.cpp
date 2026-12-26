@@ -4,6 +4,7 @@
 #include "interp/machine.hpp"
 
 #include <charconv>
+#include <type_traits>
 
 namespace splav
 {
@@ -125,6 +126,26 @@ public:
         machine.limitSteps(0);
     }
 
+    std::optional<ConstantValue> valueOf(const SyntaxNodeView& expression, Module& module,
+        const std::vector<std::pair<std::string, TypePtr>>& bindings) override
+    {
+        const std::optional<std::vector<Local>> locals = typeBindings(bindings);
+        if (!locals)
+        {
+            return std::nullopt;
+        }
+        return guarded([&] { return converted(machine.evaluateIn(expression, module, *locals)); });
+    }
+
+    std::optional<ConstantValue> constantOf(const std::string& key, Module& owner) override
+    {
+        return guarded([&]() -> std::optional<ConstantValue>
+        {
+            const Cell value = machine.constantNamed(key, owner);
+            return value ? converted(value) : std::nullopt;
+        });
+    }
+
     std::optional<ComptimeExhaustion> takeExhaustion() override
     {
         std::optional<ComptimeExhaustion> taken = std::move(exhaustion);
@@ -134,6 +155,21 @@ public:
 
     std::optional<bool> evaluateCondition(const SyntaxNodeView& condition, Module& module,
         const std::vector<std::pair<std::string, TypePtr>>& bindings) override
+    {
+        const std::optional<std::vector<Local>> locals = typeBindings(bindings);
+        if (!locals)
+        {
+            return std::nullopt;
+        }
+        return guarded([&]() -> std::optional<bool>
+        {
+            const Cell value = dereference(machine.evaluateIn(condition, module, *locals));
+            return value->kind == ValueKind::Bool ? std::optional<bool>(value->truth) : std::nullopt;
+        });
+    }
+
+private:
+    static std::optional<std::vector<Local>> typeBindings(const std::vector<std::pair<std::string, TypePtr>>& bindings)
     {
         std::vector<Local> locals;
         for (const auto& [key, type] : bindings)
@@ -145,15 +181,17 @@ public:
             }
             locals.push_back(Local{key, std::move(cell)});
         }
+        return locals;
+    }
+
+    template <typename Work>
+    std::invoke_result_t<Work> guarded(Work&& work)
+    {
         machine.limitSteps(comptimeStepBudget());
-        std::optional<bool> decided;
+        std::invoke_result_t<Work> result;
         try
         {
-            const Cell value = dereference(machine.evaluateIn(condition, module, locals));
-            if (value->kind == ValueKind::Bool)
-            {
-                decided = value->truth;
-            }
+            result = work();
         }
         catch (const Exhausted& failure)
         {
@@ -168,10 +206,96 @@ public:
             machine.reset();
         }
         machine.limitSteps(0);
-        return decided;
+        return result;
     }
 
-private:
+    std::optional<ConstantValue> converted(const Cell& cell)
+    {
+        const Value& value = *dereference(cell);
+        ConstantValue result;
+        switch (value.kind)
+        {
+        case ValueKind::Void:
+            return result;
+        case ValueKind::Bool:
+            result.kind = ConstantValue::Kind::Bool;
+            result.magnitude = value.truth ? 1 : 0;
+            return result;
+        case ValueKind::Integer:
+            result.kind = ConstantValue::Kind::Integer;
+            result.negative = value.integer.negative;
+            result.magnitude = value.integer.magnitude;
+            return result;
+        case ValueKind::Float:
+            result.kind = ConstantValue::Kind::Float;
+            result.real = value.floating;
+            return result;
+        case ValueKind::Char:
+            result.kind = ConstantValue::Kind::Char;
+            result.magnitude = value.character;
+            return result;
+        case ValueKind::Str:
+            result.kind = ConstantValue::Kind::String;
+            result.text = std::string(textView(value));
+            return result;
+        case ValueKind::Bytes:
+            result.kind = ConstantValue::Kind::Sequence;
+            for (const char symbol : textView(value))
+            {
+                ConstantValue byte;
+                byte.kind = ConstantValue::Kind::Integer;
+                byte.magnitude = static_cast<unsigned char>(symbol);
+                result.items.push_back(std::move(byte));
+            }
+            return result;
+        case ValueKind::Type:
+            result.kind = ConstantValue::Kind::Type;
+            result.text = machine.show(cell);
+            return result;
+        case ValueKind::Struct:
+        case ValueKind::Tuple:
+            result.kind = ConstantValue::Kind::Record;
+            return items(std::move(result), value.items);
+        case ValueKind::Enum:
+            result.kind = ConstantValue::Kind::Variant;
+            result.variant = value.variant;
+            return items(std::move(result), value.items);
+        case ValueKind::Optional:
+            result.kind = ConstantValue::Kind::Variant;
+            result.variant = value.items.empty() ? 0 : 1;
+            return items(std::move(result), value.items);
+        case ValueKind::Vector:
+            result.kind = ConstantValue::Kind::Sequence;
+            return items(std::move(result), value.items);
+        case ValueKind::List:
+        {
+            result.kind = ConstantValue::Kind::Sequence;
+            std::vector<Cell> elements;
+            for (size_t index = 0; index < listLength(value); ++index)
+            {
+                elements.push_back(listElement(value, index));
+            }
+            return items(std::move(result), elements);
+        }
+        default:
+            return std::nullopt;
+        }
+    }
+
+    std::optional<ConstantValue> items(ConstantValue result, const std::vector<Cell>& cells)
+    {
+        for (const Cell& item : cells)
+        {
+            std::optional<ConstantValue> element = converted(item);
+            if (!element)
+            {
+                return std::nullopt;
+            }
+            result.items.push_back(std::move(*element));
+        }
+        return result;
+    }
+
     void remember(const Exhausted& failure)
     {
         ComptimeExhaustion converted{failure.budget, {}};

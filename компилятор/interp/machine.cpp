@@ -752,6 +752,12 @@ Cell Machine::constant(const Entry& entry, SourceModule* owner)
     return value;
 }
 
+Cell Machine::constantNamed(const std::string& key, SourceModule& owner)
+{
+    const Entry* entry = declarations.lookup(&owner, key);
+    return entry != nullptr && entry->kind == EntryKind::Const ? constant(*entry, &owner) : Cell();
+}
+
 Cell Machine::entryValue(const Entry& entry, SourceModule* owner)
 {
     Value value;

@@ -134,6 +134,7 @@ public:
     [[noreturn]] void panic(const std::string& message) const;
     void write(bool error, std::string_view text) const;
     std::string show(const Cell& value);
+    Cell constantNamed(const std::string& key, Module& owner);
     bool equal(const Cell& left, const Cell& right) const;
     std::string describe(const Cell& value);
 
