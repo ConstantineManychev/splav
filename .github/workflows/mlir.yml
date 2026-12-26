@@ -28,44 +28,141 @@ env:
 
 jobs:
   dialect:
-    name: dialect (LLVM/MLIR из cmake/llvm.cmake)
-    runs-on: ubuntu-24.04
+    name: dialect (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-gcc
+            os: ubuntu-24.04
+            archive: LINUX_X64
+            c: gcc-13
+            cxx: g++-13
+          - name: linux-clang
+            os: ubuntu-24.04
+            archive: LINUX_X64
+            c: clang-18
+            cxx: clang++-18
+          - name: windows-msvc
+            os: windows-2025
+            archive: WINDOWS_X64
+            c: cl
+            cxx: cl
+          - name: windows-clang
+            os: windows-2025
+            archive: WINDOWS_X64
+            c: clang
+            cxx: clang++
+          - name: macos-clang
+            os: macos-26
+            archive: MACOS_ARM64
+            c: clang
+            cxx: clang++
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Ninja
+        run: python -m pip install ninja==1.13.0
       - name: Закреплённая версия и контрольная сумма
         id: pin
         run: |
-          version=$(sed -n 's/^set(SPLAV_LLVM_VERSION "\(.*\)")$/\1/p' cmake/llvm.cmake)
-          sha256=$(sed -n 's/^set(SPLAV_LLVM_ARCHIVE_LINUX_X64_SHA256 "\(.*\)")$/\1/p' cmake/llvm.cmake)
-          test -n "$version" && test -n "$sha256"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-      - name: Архив LLVM из кэша
+          pinned() {
+            sed -n "s/^set($1 \"\(.*\)\")\$/\1/p" cmake/llvm.cmake
+          }
+          version=$(pinned SPLAV_LLVM_VERSION)
+          if [ "$RUNNER_OS" = "Windows" ]
+          then
+            prefix=SPLAV_MLIR_ARCHIVE
+            tag="mlir-$version-windows"
+            repository="${{ github.repository }}"
+          else
+            prefix=SPLAV_LLVM_ARCHIVE
+            tag="llvmorg-$version"
+            repository="llvm/llvm-project"
+          fi
+          archive=$(pinned "${prefix}_${{ matrix.archive }}")
+          archive=${archive//'${SPLAV_LLVM_VERSION}'/$version}
+          sha256=$(pinned "${prefix}_${{ matrix.archive }}_SHA256")
+          test -n "$version" && test -n "$archive" && test -n "$sha256"
+          {
+            echo "version=$version"
+            echo "archive=$archive"
+            echo "sha256=$sha256"
+            echo "url=https://github.com/$repository/releases/download/$tag/$archive"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+      - name: Архив из кэша
         id: cache
         uses: actions/cache@v6
         with:
           path: llvm-archive
-          key: llvm-${{ steps.pin.outputs.version }}-linux-x64-${{ steps.pin.outputs.sha256 }}
-      - name: Загрузка архива LLVM
+          key: ${{ steps.pin.outputs.archive }}-${{ steps.pin.outputs.sha256 }}
+      - name: Загрузка архива
         if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p llvm-archive
-          curl -fL --retry 4 --retry-delay 5 -o llvm-archive/llvm.tar.xz \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${{ steps.pin.outputs.version }}/LLVM-${{ steps.pin.outputs.version }}-Linux-X64.tar.xz"
+          if [ "$RUNNER_OS" = "Windows" ]
+          then
+            gh release download "${{ steps.pin.outputs.tag }}" --repo "${{ github.repository }}" \
+              --pattern "${{ steps.pin.outputs.archive }}" --dir llvm-archive
+          else
+            curl -fL --retry 4 --retry-delay 5 -o "llvm-archive/${{ steps.pin.outputs.archive }}" "${{ steps.pin.outputs.url }}"
+          fi
       - name: Проверка sha256 и распаковка
         run: |
-          echo "${{ steps.pin.outputs.sha256 }}  llvm-archive/llvm.tar.xz" | sha256sum --check
-          sudo mkdir -p /mnt/llvm
-          sudo chown "$USER" /mnt/llvm
-          tar -xf llvm-archive/llvm.tar.xz -C /mnt/llvm --strip-components=1
-          echo "SPLAV_LLVM_ROOT=/mnt/llvm" >> "$GITHUB_ENV"
-          df -h / /mnt
-      - name: Зависимости сборки
+          cd llvm-archive
+          actual=$(cmake -E sha256sum "${{ steps.pin.outputs.archive }}" | cut -d " " -f 1)
+          test "$actual" = "${{ steps.pin.outputs.sha256 }}"
+          if [ "${{ matrix.name }}" = "linux-gcc" ] || [ "${{ matrix.name }}" = "linux-clang" ]
+          then
+            root=/mnt/llvm
+            sudo mkdir -p "$root"
+            sudo chown "$USER" "$root"
+          else
+            root="$(cd .. && pwd)/llvm-root"
+            if [ "$RUNNER_OS" = "Windows" ]
+            then
+              root=$(cygpath -m "$root")
+            fi
+            mkdir -p "$root"
+          fi
+          tar -xf "${{ steps.pin.outputs.archive }}" -C "$root" --strip-components=1
+          echo "SPLAV_LLVM_ROOT=$root" >> "$GITHUB_ENV"
+          df -h .
+      - name: Зависимости сборки в Linux
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libzstd-dev zlib1g-dev
+          sudo apt-get install -y libzstd-dev zlib1g-dev
+      - name: Зависимости сборки в macOS
+        if: runner.os == 'macOS'
+        run: brew list zstd > /dev/null 2>&1 || brew install zstd
+      - name: Окружение MSVC
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $root = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          cmd /c "`"$root\VC\Auxiliary\Build\vcvars64.bat`" > nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          if ('${{ matrix.name }}' -eq 'windows-clang') {
+            $bin = Join-Path $root 'VC\Tools\Llvm\x64\bin'
+            "SPLAV_C=$bin\clang.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "SPLAV_CXX=$bin\clang++.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
       - name: Настройка
-        run: cmake --preset mlir
+        run: cmake --preset mlir "-DCMAKE_C_COMPILER=${SPLAV_C:-${{ matrix.c }}}" "-DCMAKE_CXX_COMPILER=${SPLAV_CXX:-${{ matrix.cxx }}}"
       - name: Сборка
         run: cmake --build --preset mlir
       - name: Тесты

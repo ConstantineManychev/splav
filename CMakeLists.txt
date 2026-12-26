@@ -22,6 +22,7 @@ include(windows_utf8)
 
 if(SPLAV_ENABLE_MLIR)
     enable_language(C)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 endif()
 
 if(SPLAV_BUILD_TESTS)
