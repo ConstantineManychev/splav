@@ -295,14 +295,24 @@ std::string dump(const Program& program)
     std::string result;
     for (const TypeEntry& type : program.types)
     {
-        result += "тип " + type.name + (type.enumeration ? " переч" : type.columns ? " набор" : " структ") + "\n";
+        result += "тип " + type.name
+            + (type.enumeration    ? " переч"
+                    : type.columns ? " набор"
+                                   : " структ")
+            + " " + std::to_string(type.layout.size) + "/" + std::to_string(type.layout.align) + "\n";
         for (const Field& field : type.fields)
         {
-            result += "  " + field.name + ": " + typeName(field.type) + "\n";
+            result += "  " + field.name + ": " + typeName(field.type) + " @" + std::to_string(field.offset) + "\n";
         }
         for (const Variant& variant : type.variants)
         {
-            result += "  " + variant.name + "(" + listOf(variant.payload) + ")\n";
+            std::string payload;
+            for (size_t index = 0; index < variant.payload.size() && index < variant.offsets.size(); ++index)
+            {
+                payload += (payload.empty() ? "" : ", ") + typeName(variant.payload[index]) + " @"
+                    + std::to_string(variant.offsets[index]);
+            }
+            result += "  " + variant.name + "(" + payload + ")\n";
         }
     }
     for (const Constant& constant : program.constants)

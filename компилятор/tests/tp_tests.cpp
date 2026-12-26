@@ -1,4 +1,5 @@
 #include "interp/comptime.hpp"
+#include "interp/interpreter.hpp"
 #include "sema/checker.hpp"
 #include "sema/memory/check.hpp"
 #include "sema/names.hpp"
@@ -27,6 +28,140 @@ constexpr std::string_view BROKEN_DIRECTORY = "корпус/злые-типы";
 constexpr std::string_view GOLDEN_DIRECTORY = "корпус/тп";
 constexpr std::string_view TWIN_SUFFIX = ".верно.спл";
 constexpr std::string_view GOLDEN_EXTENSION = ".тп";
+
+constexpr std::string_view LAID_OUT[] = {"Точка", "Плотная", "Упакованная", "Линия", "Враг", "Фигура", "Вложенная"};
+
+constexpr std::string_view LAYOUT_PROGRAM = R"(подключить ядро.консоль
+подключить ядро.ос
+подключить ядро.текст
+
+структ Точка
+{
+    х: ц32
+    у: н8
+    имя: стр
+}
+
+[Плотный]
+структ Плотная
+{
+    флаг: бул
+    число: ц64
+    код: н16
+}
+
+[Упакованный]
+структ Упакованная
+{
+    флаг: бул
+    число: ц64
+}
+
+[Выравнивание(64)]
+структ Линия
+{
+    счётчик: н32
+    [Выравнивание(16)]
+    метка: н8
+}
+
+набор Враг
+{
+    жизнь: н8
+    позиция: ц64
+}
+
+переч Фигура
+{
+    Круг(радиус: в64)
+    Отрезок(ц32, ц32)
+    Ничто
+}
+
+структ Вложенная
+{
+    первая: ?ц32
+    вторая: ?&Точка
+    третья: (н8, ц64)
+    четвёртая: [3]н16
+    пятая: Фигура
+    шестая: []н8
+    седьмая: Вектор(в32, 3)
+}
+
+функ использовать(а: Точка, б: Плотная, г: Упакованная, д: Линия, е: Враг, ж: Фигура, з: Вложенная)
+{
+}
+
+функ описать(компил Т: тип) требует Регион -> стр
+{
+    изм выход = текст.Построитель.новый()
+    выбор компил_инфо(Т)
+    {
+        Структура(инфо) =>
+        {
+            выход.добавить(текст.формат("{}/{}:", инфо.размер, инфо.выравнивание))
+            цикл компил поле в инфо.поля
+            {
+                выход.добавить(текст.формат(" {}", поле.смещение))
+            }
+        }
+        Набор(инфо) =>
+        {
+            выход.добавить(текст.формат("{}/{}:", инфо.размер, инфо.выравнивание))
+            цикл компил поле в инфо.поля
+            {
+                выход.добавить(текст.формат(" {}", поле.смещение))
+            }
+        }
+        Перечисление(инфо) =>
+        {
+            выход.добавить(текст.формат("{}/{}:", инфо.размер, инфо.выравнивание))
+            цикл компил вариант в инфо.варианты
+            {
+                цикл компил поле в вариант.нагрузка
+                {
+                    выход.добавить(текст.формат(" {}", поле.смещение))
+                }
+            }
+        }
+        _ => {}
+    }
+    возврат выход.готово()
+}
+
+функ вход() -> Итог(пусто, ос.ОшибкаВвода)
+{
+    регион
+    {
+        попытка консоль.печать(описать(Точка))
+        попытка консоль.печать(описать(Плотная))
+        попытка консоль.печать(описать(Упакованная))
+        попытка консоль.печать(описать(Линия))
+        попытка консоль.печать(описать(Враг))
+        попытка консоль.печать(описать(Фигура))
+        попытка консоль.печать(описать(Вложенная))
+    }
+    возврат Успех()
+}
+)";
+
+std::string laidOut(const tp::TypeEntry& entry)
+{
+    std::string text = std::to_string(entry.layout.size) + "/" + std::to_string(entry.layout.align) + ":";
+    for (const tp::Field& field : entry.fields)
+    {
+        text += " " + std::to_string(field.offset);
+    }
+    for (const tp::Variant& variant : entry.variants)
+    {
+        for (const uint64_t offset : variant.offsets)
+        {
+            text += " " + std::to_string(offset);
+        }
+    }
+    return text + "\n";
+}
 
 tp::Program typed(const std::filesystem::path& root, const std::filesystem::path& file)
 {
@@ -145,4 +280,42 @@ SPLAV_TEST(dumpsGoldenPrograms, "тп: эталонный дамп с явным
         ++examples;
     }
     context.expect(examples > 0, "есть эталонные программы");
+}
+
+SPLAV_TEST(laysOutLikeReflection, "тп: раскладка типов совпадает с `компил_инфо` интерпретатора")
+{
+    const auto program = std::make_shared<Program>(context.root(), context.root() / pathFromUtf8("библиотека"));
+    Module* entry = program->loadSource(std::string(LAYOUT_PROGRAM), "проба");
+    context.expect(entry != nullptr && entry->syntax.empty(), "проба разбирается");
+    if (entry == nullptr || !entry->syntax.empty())
+    {
+        return;
+    }
+    std::vector<Report> reports = resolveNames(*program, *entry, Language::Russian, makeComptimeEvaluator);
+    if (reports.empty())
+    {
+        reports = checkTypes(*program, *entry, Language::Russian, makeComptimeEvaluator);
+    }
+    for (const Report& report : reports)
+    {
+        context.fail(renderReport(report, entry->source, Language::Russian));
+    }
+    const tp::Program built = tp::build(program, *entry, makeComptimeEvaluator);
+    std::string expected;
+    for (const std::string_view name : LAID_OUT)
+    {
+        const std::string suffix = "." + std::string(name);
+        for (const tp::TypeEntry& type : built.types)
+        {
+            expected += type.name.ends_with(suffix) ? laidOut(type) : std::string();
+        }
+    }
+    std::string printed;
+    RunOptions options;
+    options.arguments = {"проба"};
+    options.write = [&printed](bool error, std::string_view text) { printed += error ? "" : text; };
+    context.expectEqual(runProgram(*program, *entry, options), 0, "код выхода");
+    context.expectEqual(printed, expected, "размеры, выравнивания и смещения");
+    context.expectEqual(
+        static_cast<size_t>(std::count(expected.begin(), expected.end(), '\n')), std::size(LAID_OUT), "все типы");
 }

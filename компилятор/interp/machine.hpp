@@ -3,6 +3,7 @@
 #include "interp/interpreter.hpp"
 #include "interp/value.hpp"
 #include "sema/declarations.hpp"
+#include "sema/layout.hpp"
 
 #include <cstdio>
 #include <deque>
@@ -165,18 +166,12 @@ public:
     int32_t nextDescriptor = 3;
 
 private:
-    struct Layout
-    {
-        size_t size = 0;
-        size_t align = 1;
-    };
-
     struct FieldLayout
     {
         std::string name;
         Cell type;
         Layout layout;
-        size_t offset = 0;
+        uint64_t offset = 0;
     };
 
     struct EnumLayout
@@ -188,7 +183,7 @@ private:
     std::vector<Local> bindingsOf(const Cell& type) const;
     Layout layoutOf(const Cell& type);
     std::vector<FieldLayout> fieldLayouts(const TypeDecl& decl, const std::vector<Local>& bindings);
-    Layout placeFields(std::vector<FieldLayout>& fields, size_t start, bool dense, size_t minimumAlign);
+    Placement structPlacement(const TypeDecl& decl, const std::vector<FieldLayout>& fields);
     EnumLayout enumLayout(const TypeDecl& decl, const std::vector<Local>& bindings);
     void initialize();
     Frame& frame();

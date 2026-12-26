@@ -2,6 +2,7 @@ add_library(splav_sema STATIC
     checker.cpp
     coverage.cpp
     declarations.cpp
+    layout.cpp
     memory/ast.cpp
     memory/body.cpp
     memory/check.cpp

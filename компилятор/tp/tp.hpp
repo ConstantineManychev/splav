@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sema/layout.hpp"
 #include "sema/types.hpp"
 #include "syntax/syntax_kind.hpp"
 
@@ -205,12 +206,14 @@ struct Field
 {
     std::string name;
     TypePtr type;
+    uint64_t offset = 0;
 };
 
 struct Variant
 {
     std::string name;
     std::vector<TypePtr> payload;
+    std::vector<uint64_t> offsets;
 };
 
 struct TypeEntry
@@ -218,6 +221,8 @@ struct TypeEntry
     std::string name;
     bool enumeration = false;
     bool columns = false;
+    Layout layout;
+    uint64_t tagBytes = 0;
     std::vector<Field> fields;
     std::vector<Variant> variants;
 };
@@ -240,6 +245,7 @@ struct Program
 };
 
 std::string typeName(const TypePtr& type);
+Layout layoutOf(const Program& program, const TypePtr& type);
 std::string opName(Op op);
 Operator operatorOf(SyntaxKind kind);
 std::string_view operatorSpelling(Operator operation);

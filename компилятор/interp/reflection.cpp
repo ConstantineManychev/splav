@@ -17,26 +17,8 @@ using enum SyntaxKind;
 namespace
 {
 
-constexpr size_t POINTER_BYTES = 8;
-constexpr size_t SMALL_TAG_LIMIT = 256;
-constexpr size_t MEDIUM_TAG_LIMIT = 65536;
 constexpr std::array SCALAR_TYPE_NAMES = {"стр", "сим", "бул", "пусто", "никогда", "тип"};
 constexpr std::array POINTER_LIKE = {"&", "&дин", "функ", "&функ"};
-
-size_t roundUp(size_t value, size_t alignment)
-{
-    return alignment <= 1 ? value : (value + alignment - 1) / alignment * alignment;
-}
-
-size_t nextPowerOfTwo(size_t value)
-{
-    size_t result = 1;
-    while (result < value)
-    {
-        result *= 2;
-    }
-    return result;
-}
 
 Cell typeCellNamed(std::string name, std::vector<Cell> items, bool flag)
 {
@@ -51,38 +33,6 @@ Cell typeCellNamed(std::string name, std::vector<Cell> items, bool flag)
 Cell unknownTypeCell()
 {
     return typeCellNamed("?", {}, false);
-}
-
-std::optional<size_t> attributeNumber(const SyntaxNodeView& node, std::string_view name)
-{
-    for (const SyntaxNodeView& attribute : node.nodes())
-    {
-        const std::optional<SyntaxToken> identifier = attribute.token(Identifier);
-        if (attribute.kind() != Attribute || !identifier || nameKey(identifier->text) != nameKey(name))
-        {
-            continue;
-        }
-        for (const SyntaxToken& token : attribute.tokens())
-        {
-            if (token.kind == Integer)
-            {
-                size_t number = 0;
-                std::from_chars(token.text.data(), token.text.data() + token.text.size(), number);
-                return number;
-            }
-        }
-        for (const SyntaxNodeView& argument : attribute.nodes())
-        {
-            if (const std::optional<SyntaxToken> first = argument.firstToken(); first && first->kind == Integer)
-            {
-                size_t number = 0;
-                std::from_chars(first->text.data(), first->text.data() + first->text.size(), number);
-                return number;
-            }
-        }
-        return 0;
-    }
-    return std::nullopt;
 }
 
 }
@@ -295,67 +245,29 @@ Cell Machine::typeValue(const SyntaxNodeView& node, SourceModule* module, const 
 
 std::vector<Machine::FieldLayout> Machine::fieldLayouts(const TypeDecl& decl, const std::vector<Local>& bindings)
 {
-    std::vector<SyntaxNodeView> fieldNodes;
-    if (const SyntaxNodeView list = decl.node.node(FieldList))
-    {
-        for (const SyntaxNodeView& field : list.nodes())
-        {
-            if (field.kind() == Field && field.token(Identifier))
-            {
-                fieldNodes.push_back(field);
-            }
-        }
-    }
     std::vector<FieldLayout> fields;
-    const bool packed = attributeNumber(decl.node, "Упакованный").has_value();
     for (size_t index = 0; index < decl.fields.size(); ++index)
     {
         FieldLayout field;
         field.name = decl.fields[index].display;
         field.type = typeValue(decl.fields[index].type, decl.module, &bindings);
         field.layout = layoutOf(field.type);
-        if (index < fieldNodes.size())
-        {
-            if (const std::optional<size_t> aligned = attributeNumber(fieldNodes[index], "Выравнивание"))
-            {
-                field.layout.align = std::max(field.layout.align, *aligned);
-            }
-        }
-        if (packed)
-        {
-            field.layout.align = 1;
-        }
         fields.push_back(std::move(field));
     }
     return fields;
 }
 
-Machine::Layout Machine::placeFields(std::vector<FieldLayout>& fields, size_t start, bool dense, size_t minimumAlign)
+Placement Machine::structPlacement(const TypeDecl& decl, const std::vector<FieldLayout>& fields)
 {
-    std::vector<size_t> order(fields.size());
-    for (size_t index = 0; index < order.size(); ++index)
+    std::vector<Layout> layouts;
+    for (const FieldLayout& field : fields)
     {
-        order[index] = index;
+        layouts.push_back(field.layout);
     }
-    if (dense)
-    {
-        std::stable_sort(order.begin(), order.end(),
-            [&](size_t left, size_t right) { return fields[left].layout.align > fields[right].layout.align; });
-    }
-    size_t offset = start;
-    size_t align = std::max<size_t>(1, minimumAlign);
-    for (const size_t index : order)
-    {
-        FieldLayout& field = fields[index];
-        offset = roundUp(offset, field.layout.align);
-        field.offset = offset;
-        offset += field.layout.size;
-        align = std::max(align, field.layout.align);
-    }
-    return Layout{offset, align};
+    return recordPlacement(recordShape(decl.node), std::move(layouts));
 }
 
-Machine::Layout Machine::layoutOf(const Cell& typeCell)
+Layout Machine::layoutOf(const Cell& typeCell)
 {
     const Value& type = *dereference(typeCell);
     if (type.kind != ValueKind::Type)
@@ -368,22 +280,7 @@ Machine::Layout Machine::layoutOf(const Cell& typeCell)
         const std::vector<Local> bindings = bindingsOf(typeCell);
         if (decl.kind == DeclKind::Struct)
         {
-            std::vector<FieldLayout> fields = fieldLayouts(decl, bindings);
-            if (decl.node.hasToken(KwSet))
-            {
-                Layout layout;
-                for (const FieldLayout& field : fields)
-                {
-                    layout.size += field.layout.size;
-                    layout.align = std::max(layout.align, field.layout.align);
-                }
-                return layout;
-            }
-            const bool dense = attributeNumber(decl.node, "Плотный").has_value();
-            const size_t minimum = attributeNumber(decl.node, "Выравнивание").value_or(1);
-            Layout layout = placeFields(fields, 0, dense, minimum);
-            layout.size = roundUp(layout.size, layout.align);
-            return layout;
+            return structPlacement(decl, fieldLayouts(decl, bindings)).layout;
         }
         if (decl.kind == DeclKind::Enum)
         {
@@ -392,67 +289,40 @@ Machine::Layout Machine::layoutOf(const Cell& typeCell)
         return Layout{};
     }
     const auto item = [&](size_t index) { return index < type.items.size() ? type.items[index] : unknownTypeCell(); };
-    if (const std::optional<Number> number = numberNamed(type.name))
+    if (const std::optional<Layout> builtin = builtinLayout(type.name))
     {
-        const size_t bytes = numberBits(*number) / 8;
-        return Layout{bytes, bytes};
+        return *builtin;
     }
-    if (type.name == "ц128" || type.name == "н128")
+    if (type.name == "[]" || type.name == "&дин" || type.name == "&функ")
     {
-        return Layout{16, 16};
-    }
-    if (type.name == "в16")
-    {
-        return Layout{2, 2};
-    }
-    if (type.name == "бул")
-    {
-        return Layout{1, 1};
-    }
-    if (type.name == "сим")
-    {
-        return Layout{4, 4};
-    }
-    if (type.name == "стр" || type.name == "[]" || type.name == "&дин" || type.name == "&функ")
-    {
-        return Layout{2 * POINTER_BYTES, POINTER_BYTES};
+        return FAT_POINTER;
     }
     if (type.name == "&" || type.name == "*" || type.name == "функ")
     {
-        return Layout{POINTER_BYTES, POINTER_BYTES};
+        return THIN_POINTER;
     }
     if (type.name == "[Н]")
     {
-        const Layout element = layoutOf(item(0));
-        return Layout{element.size * type.length, element.align};
+        return arrayLayout(layoutOf(item(0)), type.length);
     }
     if (type.name == "Вектор")
     {
-        const size_t bytes = nextPowerOfTwo(numberBits(type.number) / 8 * type.length);
-        return Layout{bytes, bytes};
+        return vectorLayout(numberBits(type.number) / 8, type.length);
     }
     if (type.name == "()")
     {
-        std::vector<FieldLayout> fields;
+        std::vector<Layout> elements;
         for (const Cell& element : type.items)
         {
-            fields.push_back(FieldLayout{std::string(), element, layoutOf(element), 0});
+            elements.push_back(layoutOf(element));
         }
-        Layout layout = placeFields(fields, 0, false, 1);
-        layout.size = roundUp(layout.size, layout.align);
-        return layout;
+        return recordPlacement(RecordShape{}, std::move(elements)).layout;
     }
     if (type.name == "?")
     {
         const Cell inner = dereference(item(0));
-        if (std::find(POINTER_LIKE.begin(), POINTER_LIKE.end(), inner->name) != POINTER_LIKE.end())
-        {
-            return layoutOf(inner);
-        }
-        const Layout payload = layoutOf(inner);
-        const size_t offset = roundUp(1, payload.align);
-        const size_t align = std::max<size_t>(1, payload.align);
-        return Layout{roundUp(offset + payload.size, align), align};
+        const bool niche = std::find(POINTER_LIKE.begin(), POINTER_LIKE.end(), inner->name) != POINTER_LIKE.end();
+        return optionalLayout(layoutOf(inner), niche);
     }
     return Layout{0, 1};
 }
@@ -460,7 +330,6 @@ Machine::Layout Machine::layoutOf(const Cell& typeCell)
 Machine::EnumLayout Machine::enumLayout(const TypeDecl& decl, const std::vector<Local>& bindings)
 {
     EnumLayout result;
-    const size_t tag = decl.variants.size() <= SMALL_TAG_LIMIT ? 1 : decl.variants.size() <= MEDIUM_TAG_LIMIT ? 2 : 4;
     std::vector<std::vector<std::string>> names(decl.variants.size());
     if (const SyntaxNodeView list = decl.node.node(VariantList))
     {
@@ -482,28 +351,30 @@ Machine::EnumLayout Machine::enumLayout(const TypeDecl& decl, const std::vector<
             ++position;
         }
     }
-    size_t payloadAlign = 1;
+    std::vector<std::vector<Layout>> payloads;
     for (size_t index = 0; index < decl.variants.size(); ++index)
     {
         std::vector<FieldLayout> fields;
+        std::vector<Layout> layouts;
         for (size_t field = 0; field < decl.variants[index].payload.size(); ++field)
         {
             const Cell type = typeValue(decl.variants[index].payload[field], decl.module, &bindings);
             const std::string name = field < names[index].size() ? names[index][field] : std::string();
             fields.push_back(FieldLayout{name, type, layoutOf(type), 0});
-            payloadAlign = std::max(payloadAlign, fields.back().layout.align);
+            layouts.push_back(fields.back().layout);
         }
         result.variants.push_back(std::move(fields));
+        payloads.push_back(std::move(layouts));
     }
-    const size_t payloadOffset = roundUp(tag, payloadAlign);
-    size_t end = tag;
-    for (std::vector<FieldLayout>& fields : result.variants)
+    const EnumPlacement placed = enumPlacement(payloads);
+    for (size_t index = 0; index < result.variants.size(); ++index)
     {
-        const Layout placed = placeFields(fields, payloadOffset, false, 1);
-        end = std::max(end, placed.size);
+        for (size_t field = 0; field < result.variants[index].size(); ++field)
+        {
+            result.variants[index][field].offset = placed.offsets[index][field];
+        }
     }
-    result.layout.align = std::max(tag, payloadAlign);
-    result.layout.size = roundUp(end, result.layout.align);
+    result.layout = placed.layout;
     return result;
 }
 
@@ -555,9 +426,10 @@ Cell Machine::typeInfo(const Cell& typeCell)
         {
             std::vector<FieldLayout> fields = fieldLayouts(decl, bindings);
             const bool set = decl.node.hasToken(KwSet);
-            if (!set)
+            const Placement placed = structPlacement(decl, fields);
+            for (size_t index = 0; index < fields.size(); ++index)
             {
-                placeFields(fields, 0, attributeNumber(decl.node, "Плотный").has_value(), 1);
+                fields[index].offset = placed.offsets[index];
             }
             const Cell described = structValue(
                 structureInfo, {stringCell(typeName(type)), size(layout.size), size(layout.align), fieldsOf(fields)});

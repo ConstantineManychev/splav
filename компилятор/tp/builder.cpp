@@ -1,4 +1,5 @@
 #include "tp/builder.hpp"
+#include "tp/layout.hpp"
 
 #include "sema/checker.hpp"
 #include "sema/declarations.hpp"
@@ -31,7 +32,6 @@ using Bindings = std::map<std::string, TypePtr>;
 constexpr std::string_view UNIQUE_TYPE = "Уник";
 constexpr std::string_view RANGE_TYPE = "Диапазон";
 constexpr std::string_view RESULT_NAME = "Итог";
-constexpr std::string_view DYN_MARK = "дин";
 constexpr size_t INSTANCE_DEPTH_LIMIT = 64;
 
 size_t typeDepth(const TypePtr& type)
@@ -84,11 +84,6 @@ TypePtr settledLiteral(const TypePtr& type)
 bool numericLike(const TypePtr& type)
 {
     return isNumeric(type) || (type && type->kind == TypeKind::Vector);
-}
-
-bool isDyn(const TypePtr& type)
-{
-    return type && type->kind == TypeKind::Named && type->builtin == DYN_MARK;
 }
 
 bool isUnique(const TypePtr& type)
@@ -2580,6 +2575,7 @@ private:
             collectType(constant.type, seen, queue);
             collectNode(constant.value, seen, queue);
         }
+        std::vector<std::pair<TypeEntry, RecordShape>> entries;
         while (!queue.empty())
         {
             const TypePtr type = queue.front();
@@ -2593,7 +2589,7 @@ private:
                 const std::vector<std::vector<TypePtr>> payloads = typer.variants(type);
                 for (size_t index = 0; index < payloads.size(); ++index)
                 {
-                    entry.variants.push_back(tp::Variant{type->decl->variants[index].display, payloads[index]});
+                    entry.variants.push_back(tp::Variant{type->decl->variants[index].display, payloads[index], {}});
                     for (const TypePtr& payload : payloads[index])
                     {
                         collectType(payload, seen, queue);
@@ -2605,14 +2601,21 @@ private:
                 const std::vector<TypePtr> fields = typer.fields(type);
                 for (size_t index = 0; index < fields.size(); ++index)
                 {
-                    entry.fields.push_back(tp::Field{type->decl->fields[index].display, fields[index]});
+                    entry.fields.push_back(tp::Field{type->decl->fields[index].display, fields[index], 0});
                     collectType(fields[index], seen, queue);
                 }
             }
-            result.types.push_back(std::move(entry));
+            entries.emplace_back(std::move(entry), recordShape(type->decl->node));
         }
-        std::sort(result.types.begin(), result.types.end(),
-            [](const TypeEntry& left, const TypeEntry& right) { return left.name < right.name; });
+        std::sort(entries.begin(), entries.end(),
+            [](const auto& left, const auto& right) { return left.first.name < right.first.name; });
+        std::vector<RecordShape> shapes;
+        for (auto& [entry, shape] : entries)
+        {
+            result.types.push_back(std::move(entry));
+            shapes.push_back(std::move(shape));
+        }
+        placeTypes(result.types, shapes);
     }
 
     std::shared_ptr<splav::Program> program;
