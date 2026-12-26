@@ -3,6 +3,7 @@
 #include "syntax/lexer.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <optional>
 #include <utility>
 
