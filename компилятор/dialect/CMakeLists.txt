@@ -2,7 +2,7 @@ include(llvm)
 splav_require_pinned_mlir()
 
 include_directories(SYSTEM ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
-include_directories("${PROJECT_SOURCE_DIR}/компилятор" "${PROJECT_BINARY_DIR}/компилятор")
+include_directories("${PROJECT_SOURCE_DIR}/компилятор" "${PROJECT_BINARY_DIR}/compiler")
 separate_arguments(SPLAV_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 add_definitions(${SPLAV_LLVM_DEFINITIONS})
 

@@ -29,4 +29,4 @@ if(SPLAV_BUILD_TESTS)
     enable_testing()
 endif()
 
-add_subdirectory(компилятор)
+add_subdirectory(компилятор compiler)
