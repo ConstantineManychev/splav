@@ -22,6 +22,7 @@ add_mlir_dialect_library(splav_dialect
     MLIRIR
     MLIRInferTypeOpInterface
 )
+splav_link_pinned_llvm(splav_dialect)
 
 add_subdirectory(splav-opt)
 

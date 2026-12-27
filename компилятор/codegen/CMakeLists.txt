@@ -64,3 +64,4 @@ target_link_libraries(splav_codegen
     MLIRTargetLLVMIRExport
     ${SPLAV_LLVM_LIBRARIES}
 )
+splav_link_pinned_llvm(splav_codegen)
