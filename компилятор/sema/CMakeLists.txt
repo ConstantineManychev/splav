@@ -3,6 +3,7 @@ add_library(splav_sema STATIC
     coverage.cpp
     declarations.cpp
     layout.cpp
+    literal_fold.cpp
     memory/ast.cpp
     memory/body.cpp
     memory/check.cpp

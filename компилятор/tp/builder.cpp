@@ -4,6 +4,7 @@
 
 #include "sema/checker.hpp"
 #include "sema/declarations.hpp"
+#include "sema/literal_fold.hpp"
 #include "sema/naming.hpp"
 #include "sema/syntax_view.hpp"
 #include "syntax/lexer.hpp"
@@ -665,8 +666,30 @@ private:
         return deref(expression(node));
     }
 
+    Node constantExpression(const SyntaxNodeView& node, const SyntaxNodeView& typed, const Folded& folded)
+    {
+        const std::optional<uint64_t> magnitude = folded.value.magnitude();
+        if (folded.error != FoldError::None || !magnitude)
+        {
+            return error(node, "выражение из литералов не вычисляется");
+        }
+        TypePtr type = typeOf(typed);
+        const auto expected = facts.expected.find(nodeKey(typed));
+        if (literalKind(type) && expected != facts.expected.end() && numericLike(expected->second))
+        {
+            type = expected->second;
+        }
+        Node built = make(Op::Literal, type, node, folded.value.text());
+        built.literal = Scalar{*magnitude, folded.value.negative()};
+        return built;
+    }
+
     Node raw(const SyntaxNodeView& node)
     {
+        if (node.kind() != Literal && literalExpression(node))
+        {
+            return constantExpression(node, node, foldLiteral(node));
+        }
         switch (node.kind())
         {
         case Literal:
@@ -1305,8 +1328,11 @@ private:
     {
         const std::vector<SyntaxNodeView> operands = node.nodes();
         const std::vector<SyntaxToken> operators = node.tokens();
-        Node built = expression(operands.front());
-        for (size_t position = 1; position < operands.size() && position <= operators.size(); ++position)
+        const size_t constant = literalOperands(node);
+        Node built = constant > 1 ? constantExpression(node, operands.front(), foldLiteral(node, constant))
+                                  : expression(operands.front());
+        for (size_t position = std::max<size_t>(constant, 1);
+            position < operands.size() && position <= operators.size(); ++position)
         {
             Node right = expression(operands[position]);
             if (const CallFact* fact = operatorAt(operands[position]))

@@ -4,6 +4,7 @@
 #include "interp/value.hpp"
 #include "sema/declarations.hpp"
 #include "sema/layout.hpp"
+#include "sema/literal_fold.hpp"
 
 #include <cstdio>
 #include <deque>
@@ -246,6 +247,7 @@ private:
     Cell nativeMethod(const Cell& receiver, const std::string& key, std::vector<Cell>& arguments, bool& handled);
     Cell construct(const TypeDecl* decl, uint32_t variant, std::vector<Cell> arguments);
     Cell index(const SyntaxNodeView& node);
+    Cell literalValue(const SyntaxNodeView& node, const Wide& value);
     Cell binary(const SyntaxNodeView& node);
     Cell arithmetic(SyntaxKind operation, const Cell& left, const Cell& right);
     Cell vectorArithmetic(SyntaxKind operation, const Cell& left, const Cell& right);

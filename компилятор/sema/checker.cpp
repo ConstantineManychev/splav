@@ -4,6 +4,7 @@
 #include "sema/coverage.hpp"
 #include "sema/declarations.hpp"
 #include "sema/facts.hpp"
+#include "sema/literal_fold.hpp"
 #include "sema/naming.hpp"
 #include "sema/syntax_view.hpp"
 #include "sema/types.hpp"
@@ -70,6 +71,12 @@ struct Instantiations
 {
     std::set<std::string> started;
     int depth = 0;
+};
+
+struct LiteralSite
+{
+    SyntaxNodeView node;
+    size_t operands = 0;
 };
 
 class Checker
@@ -178,6 +185,7 @@ public:
         {
             checkItem(item);
         }
+        settlePendingLiterals();
         std::stable_sort(reports.begin(), reports.end(),
             [](const Report& left, const Report& right) { return left.offset < right.offset; });
         return std::move(reports);
@@ -765,6 +773,10 @@ private:
             const TypePtr value = infer(parts[1], declared);
             expectCompatible(value, declared, parts[1], parts[0]);
         }
+        if (!parts.empty() && !item.hasToken(Colon) && literalExpression(parts.back()))
+        {
+            checkLiteralValue(parts.back(), 0, builtinType("ц64"));
+        }
         if (!parts.empty() && evaluator && parts.back().kind() != Literal
             && resolveType(parts.back(), context)->kind == TypeKind::Unknown)
         {
@@ -1322,9 +1334,16 @@ private:
         const int savedOpen = openComptime;
         const bool savedRegion = regionContext;
         const std::map<std::string, TypePtr>* savedBindings = instanceBindings;
+        std::map<NodeKey, LiteralSite> savedPending;
+        std::swap(savedPending, pendingLiterals);
+        std::set<NodeKey> savedSettled;
+        std::swap(savedSettled, settledLiterals);
         openComptime = 0;
         instanceBindings = bindings;
         checkFunction(function.item, function.signature.hasToken(Dot) ? nullptr : function.owner);
+        settlePendingLiterals();
+        std::swap(savedPending, pendingLiterals);
+        std::swap(savedSettled, settledLiterals);
         std::vector<Report> captured = std::move(reports);
         instanceBindings = savedBindings;
         regionContext = savedRegion;
@@ -1456,6 +1475,10 @@ private:
 
     void noteExpected(const SyntaxNodeView& node, const TypePtr& expected)
     {
+        if (node)
+        {
+            settleLiteral(node, expected);
+        }
         if (facts != nullptr && node && isKnown(refined(expected)))
         {
             facts->expected[nodeKey(node)] = refined(expected);
@@ -2924,8 +2947,132 @@ private:
                 bindPattern(alternative, type, mutableBinding);
             }
             return;
+        case LiteralPattern:
+            checkLiteralPattern(pattern, stripReferences(type));
+            return;
         default:
             return;
+        }
+    }
+
+    void checkLiteralPattern(const SyntaxNodeView& pattern, const TypePtr& type)
+    {
+        const TypePtr target = literalTarget(type);
+        if (!target || target->kind != TypeKind::Integer)
+        {
+            return;
+        }
+        bool negative = false;
+        for (const SyntaxToken& token : pattern.tokens())
+        {
+            if (token.kind == Integer)
+            {
+                checkLiteralRange(token, target, negative);
+            }
+            negative = token.kind == Minus;
+        }
+    }
+
+    TypePtr literalTarget(const TypePtr& type) const
+    {
+        TypePtr target = refined(stripReferences(type));
+        while (target && (target->kind == TypeKind::Optional || target->kind == TypeKind::Vector))
+        {
+            target = refined(stripReferences(target->inner));
+        }
+        const bool decides = target
+            && (target->kind == TypeKind::Integer || target->kind == TypeKind::Float
+                || target->kind == TypeKind::Parameter);
+        return decides ? target : nullptr;
+    }
+
+    void settleLiteral(const SyntaxNodeView& node, const TypePtr& type)
+    {
+        const auto found = pendingLiterals.find(nodeKey(node));
+        const TypePtr target = literalTarget(type);
+        if (found == pendingLiterals.end() || !target || literalDepth != 0)
+        {
+            return;
+        }
+        const size_t operands = found->second.operands;
+        pendingLiterals.erase(found);
+        settledLiterals.insert(nodeKey(node));
+        if (target->kind == TypeKind::Integer)
+        {
+            checkLiteralValue(node, operands, target);
+        }
+    }
+
+    void settlePendingLiterals()
+    {
+        for (const auto& [key, site] : pendingLiterals)
+        {
+            checkLiteralValue(site.node, site.operands, builtinType("ц64"));
+            settledLiterals.insert(key);
+        }
+        pendingLiterals.clear();
+    }
+
+    static std::optional<std::pair<SyntaxToken, bool>> signedLiteral(const SyntaxNodeView& node, bool negative)
+    {
+        if (node.kind() == Literal && node.token(Integer))
+        {
+            return std::pair(*node.token(Integer), negative);
+        }
+        const bool minus = node.kind() == PrefixExpr && node.hasToken(Minus) && !negative;
+        if ((node.kind() == ParenExpr || minus) && node.nodes().size() == 1)
+        {
+            return signedLiteral(node.nodes().front(), negative || minus);
+        }
+        return std::nullopt;
+    }
+
+    void checkLiteralValue(const SyntaxNodeView& node, size_t operands, const TypePtr& type)
+    {
+        const std::optional<IntegerRange> range = integerRange(type->builtin);
+        if (!range || range->wide)
+        {
+            return;
+        }
+        if (operands == 0)
+        {
+            if (const auto single = signedLiteral(node, false))
+            {
+                checkLiteralRange(single->first, type, single->second);
+                return;
+            }
+        }
+        const Folded folded = operands == 0 ? foldLiteral(node) : foldLiteral(node, operands);
+        const uint32_t end = operands == 0 ? node.end() : node.nodes()[operands - 1].end();
+        const uint32_t length = end - node.offset();
+        if (folded.error != FoldError::None)
+        {
+            report(305, node.offset(), length,
+                say("выражение из литералов не вычисляется: ", "the literal expression cannot be evaluated: ")
+                    + foldProblem(folded.error));
+            return;
+        }
+        if (folded.value.fits(*range))
+        {
+            return;
+        }
+        report(305, node.offset(), length,
+            say("значение выражения `", "the value `") + folded.value.text()
+                + say("` не помещается в `", "` of the expression does not fit `") + type->builtin
+                + say("`: допустимо от ", "`: the range is ") + range->minimumText + say(" до ", " to ")
+                + range->maximumText);
+    }
+
+    std::string foldProblem(FoldError error) const
+    {
+        switch (error)
+        {
+        case FoldError::DivisionByZero:
+            return say("деление на ноль", "division by zero");
+        case FoldError::NegativeShift:
+            return say("сдвиг на отрицательное число бит", "shift by a negative number of bits");
+        default:
+            return say("значение шире 128 бит", "the value is wider than 128 bits");
         }
     }
 
@@ -3317,7 +3464,9 @@ private:
             typeContext = TypeContext{owner, {}, nullptr, {}};
             const int savedOpen = openComptime;
             openComptime = 0;
+            std::map<NodeKey, LiteralSite> savedPending = pendingLiterals;
             type = settled(infer(parts.back(), unknownType()));
+            pendingLiterals = std::move(savedPending);
             openComptime = savedOpen;
             typeContext = savedContext;
             std::swap(savedReported, reported);
@@ -3331,7 +3480,22 @@ private:
 
     TypePtr infer(const SyntaxNodeView& node, const TypePtr& expected)
     {
+        const bool literal = literalDepth == 0 && literalExpression(node);
+        if (literal)
+        {
+            if (!settledLiterals.contains(nodeKey(node)))
+            {
+                pendingLiterals.insert_or_assign(nodeKey(node), LiteralSite{node, 0});
+            }
+            ++literalDepth;
+        }
         TypePtr type = inferExpression(node, expected);
+        if (literal)
+        {
+            --literalDepth;
+            settleLiteral(node, expected);
+            settleLiteral(node, type);
+        }
         if (type)
         {
             inferredTypes[nodeKey(node)] = type;
@@ -3375,11 +3539,23 @@ private:
             }
             return builtinType("бул");
         case MembershipExpr:
-            for (const SyntaxNodeView& child : node.nodes())
+        {
+            const std::vector<SyntaxNodeView> parts = node.nodes();
+            std::vector<TypePtr> operands;
+            for (const SyntaxNodeView& child : parts)
             {
-                infer(child, unknownType());
+                operands.push_back(infer(child, unknownType()));
+            }
+            if (parts.size() == 2 && parts.back().kind() == RangeExpr)
+            {
+                for (const SyntaxNodeView& bound : parts.back().nodes())
+                {
+                    settleLiteral(bound, operands.front());
+                    settleLiteral(parts.front(), seen(bound));
+                }
             }
             return builtinType("бул");
+        }
         case IsExpr:
         {
             const std::vector<SyntaxNodeView> parts = node.nodes();
@@ -3401,6 +3577,7 @@ private:
                 const TypePtr source = infer(parts.front(), unknownType());
                 const TypePtr target = resolveType(parts.back(), typeContext);
                 checkCast(source, target, node);
+                settleLiteral(parts.front(), target);
                 return target;
             }
             return unknownType();
@@ -3611,6 +3788,10 @@ private:
         {
             return unknownType();
         }
+        for (const SyntaxNodeView& child : node.nodes())
+        {
+            settleLiteral(child, element);
+        }
         const bool full = node.nodes().empty();
         return namedType(range->type, {full ? builtinType("разм") : settled(element)});
     }
@@ -3652,7 +3833,6 @@ private:
         case Integer:
             if (expected && expected->kind == TypeKind::Integer)
             {
-                checkLiteralRange(token, expected, false);
                 return expected;
             }
             if (expected && expected->kind == TypeKind::Float)
@@ -4777,11 +4957,34 @@ private:
         }
         const std::vector<SyntaxToken> operators = node.tokens();
         const TypePtr hint = expected && isNumeric(expected) ? expected : unknownType();
+        const size_t constant = literalDepth == 0 ? literalOperands(node) : 0;
+        const bool grouped = constant > 1 && constant < operands.size();
+        if (grouped)
+        {
+            if (!settledLiterals.contains(nodeKey(node)))
+            {
+                pendingLiterals.insert_or_assign(nodeKey(node), LiteralSite{node, constant});
+            }
+            ++literalDepth;
+        }
         TypePtr left = infer(operands.front(), hint);
         for (size_t index = 1; index < operands.size(); ++index)
         {
             const SyntaxKind kind = index - 1 < operators.size() ? operators[index - 1].kind : Plus;
+            if (grouped && index == constant)
+            {
+                --literalDepth;
+            }
+            const bool untyped = literalKind(valueOf(left));
             left = combine(left, kind, operands[index], hint, node);
+            if (untyped && grouped && index >= constant)
+            {
+                settleLiteral(node, left);
+            }
+            else if (untyped && !grouped)
+            {
+                settleLiteral(operands[index - 1], left);
+            }
         }
         return left;
     }
@@ -4906,6 +5109,10 @@ private:
         const TypePtr first = valueOf(left);
         const TypePtr right = infer(operands[1], literalKind(first) ? unknownType() : first);
         const TypePtr second = valueOf(right);
+        if (literalKind(first))
+        {
+            settleLiteral(operands[0], second);
+        }
         if (isNumeric(first) && isNumeric(second) && first->builtin != second->builtin)
         {
             reportConversion(first, second, operands[1]);
@@ -4958,7 +5165,6 @@ private:
         {
             if (operand.kind() == Literal && operand.token(Integer) && expected && expected->kind == TypeKind::Integer)
             {
-                checkLiteralRange(*operand.token(Integer), expected, true);
                 if (facts != nullptr)
                 {
                     facts->types[nodeKey(operand)] = expected;
@@ -5844,6 +6050,9 @@ private:
     std::map<std::pair<const SourceModule*, uint32_t>, TypePtr> constantTypes;
     std::set<uint32_t> discarded;
     std::map<NodeKey, TypePtr> inferredTypes;
+    std::map<NodeKey, LiteralSite> pendingLiterals;
+    std::set<NodeKey> settledLiterals;
+    uint32_t literalDepth = 0;
     int unsafeDepth = 0;
     bool selfMutable = false;
     bool selfReference = false;

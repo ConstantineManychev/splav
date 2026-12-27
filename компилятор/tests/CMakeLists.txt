@@ -3,6 +3,7 @@ splav_add_executable(splav_tests
     corpus.cpp
     format_tests.cpp
     interp_tests.cpp
+    literal_tests.cpp
     lsp_tests.cpp
     main.cpp
     sema_tests.cpp

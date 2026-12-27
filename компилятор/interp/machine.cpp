@@ -2808,15 +2808,41 @@ std::pair<size_t, size_t> Machine::sliceBounds(const Value& bounds, size_t lengt
     return {from, to};
 }
 
+Cell Machine::literalValue(const SyntaxNodeView& node, const Wide& value)
+{
+    const std::optional<uint64_t> magnitude = value.magnitude();
+    if (!magnitude)
+    {
+        currentOffset = node.offset();
+        panic("значение " + value.text() + " не помещается в 64 бита");
+    }
+    return integerCell(WideInteger{value.negative(), *magnitude}, Number::Untyped);
+}
+
 Cell Machine::binary(const SyntaxNodeView& node)
 {
     Cell accumulator;
     std::optional<SyntaxToken> pending;
+    size_t skipped = literalOperands(node);
+    if (skipped > 1)
+    {
+        const Folded folded = foldLiteral(node, skipped);
+        if (folded.error == FoldError::None)
+        {
+            accumulator = literalValue(node, folded.value);
+        }
+    }
+    skipped = accumulator ? skipped : 0;
     node.forEachChild([&](const SyntaxNodeView& child, const std::optional<SyntaxToken>& token)
     {
         if (token)
         {
             pending = token;
+            return;
+        }
+        if (skipped > 0)
+        {
+            --skipped;
             return;
         }
         const Cell operand = snapshot(eval(child));
@@ -3307,6 +3333,13 @@ Cell Machine::prefix(const SyntaxNodeView& node)
         return dereference(eval(parts.front()));
     case Minus:
     {
+        if (literalExpression(node))
+        {
+            if (const Folded folded = foldLiteral(node); folded.error == FoldError::None)
+            {
+                return literalValue(node, folded.value);
+            }
+        }
         const Cell value = dereference(eval(parts.front()));
         currentOffset = node.offset();
         if (value->kind == ValueKind::Integer)
@@ -3327,6 +3360,13 @@ Cell Machine::prefix(const SyntaxNodeView& node)
     }
     case KwBitNot:
     {
+        if (literalExpression(node))
+        {
+            if (const Folded folded = foldLiteral(node); folded.error == FoldError::None)
+            {
+                return literalValue(node, folded.value);
+            }
+        }
         const Cell value = dereference(eval(parts.front()));
         const WideInteger integer = integerOf(value);
         return integerCell(integerFromBits(~integerBits(integer, value->number), value->number), value->number);
