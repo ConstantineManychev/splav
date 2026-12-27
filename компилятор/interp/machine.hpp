@@ -129,6 +129,7 @@ public:
     Cell invoke(const FunctionInfo& function, Cell receiver, std::vector<Cell> arguments);
     Cell evaluateIn(const SyntaxNodeView& expression, Module& module, const std::vector<Local>& bindings = {});
     Cell typeValue(const SyntaxNodeView& node, Module* module, const std::vector<Local>* bindings);
+    Cell zeroOf(const Cell& type);
     Cell typeInfo(const Cell& type);
     void reset();
     void limitSteps(uint64_t budget);

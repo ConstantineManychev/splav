@@ -681,7 +681,7 @@ Cell regionAllocateSlice(Call& call)
     items.reserve(length);
     for (size_t index = 0; index < length; ++index)
     {
-        items.push_back(voidCell());
+        items.push_back(call.arguments.size() > 1 ? call.machine.zeroOf(call.arguments.front()) : voidCell());
     }
     return listCell(std::move(items), false);
 }

@@ -103,6 +103,7 @@ struct Value
     bool truth = false;
     bool inclusive = false;
     bool growable = false;
+    bool inlined = false;
     WideInteger integer;
     double floating = 0;
     char32_t character = 0;
@@ -134,6 +135,8 @@ Cell optionalCell(Cell payload);
 Cell tupleCell(std::vector<Cell> items);
 Cell listCell(std::vector<Cell> items, bool growable);
 Cell copyCell(const Cell& cell);
+Cell viewOf(const Cell& cell);
+Cell fixedArrayCell(std::vector<Cell> items);
 const Cell& dereference(const Cell& cell);
 std::string_view textView(const Value& value);
 size_t listLength(const Value& value);

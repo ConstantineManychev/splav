@@ -360,11 +360,40 @@ Cell listCell(std::vector<Cell> items, bool growable)
     return cell;
 }
 
+Cell viewOf(const Cell& cell)
+{
+    auto view = std::make_shared<Value>(*cell);
+    view->inlined = false;
+    view->growable = false;
+    return view;
+}
+
+Cell fixedArrayCell(std::vector<Cell> items)
+{
+    Cell array = listCell(std::move(items), false);
+    array->inlined = true;
+    return array;
+}
+
 Cell copyCell(const Cell& cell)
 {
     auto copy = std::make_shared<Value>(*cell);
     switch (copy->kind)
     {
+    case ValueKind::List:
+        if (copy->inlined)
+        {
+            const auto first = cell->storage->begin() + static_cast<std::ptrdiff_t>(cell->start);
+            auto storage =
+                std::make_shared<std::vector<Cell>>(first, first + static_cast<std::ptrdiff_t>(cell->length));
+            for (Cell& item : *storage)
+            {
+                item = copyCell(item);
+            }
+            copy->storage = std::move(storage);
+            copy->start = 0;
+        }
+        break;
     case ValueKind::Struct:
     case ValueKind::Enum:
     case ValueKind::Optional:

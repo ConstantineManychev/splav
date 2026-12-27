@@ -650,29 +650,84 @@ Cell Machine::defaultValue(const SyntaxNodeView& type, SourceModule* module)
     {
         return voidCell();
     }
-    if (type.kind() == ArrayType)
+    std::vector<Local> visible;
+    for (const Scope& scope : frame().scopes)
     {
-        const std::vector<SyntaxNodeView> parts = type.nodes();
-        if (parts.size() < 2)
+        visible.insert(visible.end(), scope.locals.begin(), scope.locals.end());
+    }
+    return zeroOf(typeValue(type, module, &visible));
+}
+
+Cell Machine::zeroOf(const Cell& type)
+{
+    const Value& value = *dereference(type);
+    if (value.decl != nullptr)
+    {
+        if (value.decl->kind != DeclKind::Struct)
         {
             return voidCell();
         }
-        const size_t count = sizeOf(eval(parts.front()));
-        std::vector<Cell> items;
-        items.reserve(count);
-        for (size_t index = 0; index < count; ++index)
+        std::vector<Local> bindings;
+        for (size_t index = 0; index < value.decl->parameters.size() && index < value.items.size(); ++index)
         {
-            items.push_back(defaultValue(parts.back(), module));
+            bindings.push_back(Local{value.decl->parameters[index], value.items[index]});
         }
-        return listCell(std::move(items), false);
+        std::vector<Cell> items;
+        for (const FieldDecl& field : value.decl->fields)
+        {
+            items.push_back(zeroOf(typeValue(field.type, static_cast<SourceModule*>(value.decl->module), &bindings)));
+        }
+        return structValue(value.decl, std::move(items));
     }
-    if (const std::optional<Number> number = resolveNumber(type, module))
+    if (const std::optional<Number> number = numberNamed(value.name); number && value.name != VECTOR_KEY)
     {
         return isFloatNumber(*number) ? floatCell(0, *number) : integerCell(WideInteger{}, *number);
     }
-    if (type.kind() == NameExpr && type.token(Identifier) && nameKey(type.token(Identifier)->text) == "бул")
+    if (value.name == "бул")
     {
         return boolCell(false);
+    }
+    if (value.name == "сим")
+    {
+        return charCell(0);
+    }
+    if (value.name == "стр")
+    {
+        return stringCell("");
+    }
+    if (value.name == "?" && !value.items.empty())
+    {
+        return optionalCell(nullptr);
+    }
+    if (value.name == "[]")
+    {
+        return listCell({}, false);
+    }
+    const bool array = value.name == "[Н]" && !value.items.empty();
+    const bool vector = value.name == VECTOR_KEY;
+    if (array || vector || value.name == "()")
+    {
+        std::vector<Cell> items;
+        const size_t count = value.name == "()" ? value.items.size() : value.length;
+        for (size_t index = 0; index < count; ++index)
+        {
+            items.push_back(vector ? (isFloatNumber(value.number) ? floatCell(0, value.number)
+                                                                  : integerCell(WideInteger{}, value.number))
+                                   : zeroOf(value.items[array ? 0 : index]));
+        }
+        if (array)
+        {
+            return fixedArrayCell(std::move(items));
+        }
+        if (!vector)
+        {
+            return tupleCell(std::move(items));
+        }
+        Value result;
+        result.kind = ValueKind::Vector;
+        result.number = value.number;
+        result.items = std::move(items);
+        return makeCell(std::move(result));
     }
     return voidCell();
 }
@@ -2738,8 +2793,8 @@ Cell Machine::nativeMethod(const Cell& receiver, const std::string& key, std::ve
         {
             panic("граница " + std::to_string(middle) + " вне среза длины " + std::to_string(length));
         }
-        Cell head = copyCell(target);
-        Cell tail = copyCell(target);
+        Cell head = viewOf(target);
+        Cell tail = viewOf(target);
         head->growable = false;
         tail->growable = false;
         head->length = middle;
@@ -2773,8 +2828,7 @@ Cell Machine::index(const SyntaxNodeView& node)
     if (bound->kind == ValueKind::Range)
     {
         const auto [from, to] = sliceBounds(*bound, length);
-        Cell view = copyCell(receiver);
-        view->growable = false;
+        Cell view = viewOf(receiver);
         view->start = receiver->start + from;
         view->length = to - from;
         return view;
@@ -3424,7 +3478,7 @@ Cell Machine::compound(const SyntaxNodeView& node)
             coerce(item, element, module);
             items.push_back(std::move(item));
         }
-        return listCell(std::move(items), false);
+        return fixedArrayCell(std::move(items));
     }
     const TypeDecl* decl = resolveDecl(type, module);
     if (decl == nullptr)

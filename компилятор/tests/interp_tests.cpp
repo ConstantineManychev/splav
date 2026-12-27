@@ -173,6 +173,57 @@ SPLAV_TEST(operandsInWrittenOrder, "интерпретатор: операнды
     context.expectEqual(execution.output, std::string("2 101 нет нет нет да\n"), "вывод");
 }
 
+SPLAV_TEST(arraysCopyByValue, "интерпретатор: массив копируется, срез разделяет память")
+{
+    const Execution execution = runChecked(context, R"(подключить ядро.консоль
+
+структ Ряд
+{
+    числа: [2]ц32
+}
+
+функ вход()
+{
+    изм массив = [2]ц32{1, 2}
+    копия = массив
+    изм ряд = Ряд{числа: массив}
+    другой = ряд
+    изм срез = массив[..]
+    массив[0] = 10
+    ряд.числа[1] = 20
+    _ = консоль.печать(копия[0], " ", срез[0], " ", другой.числа[1], " ", ряд.числа[1])
+}
+)");
+    context.expectEqual(execution.errors, std::string(), "ошибки");
+    context.expectEqual(execution.output, std::string("1 10 2 20\n"), "вывод");
+}
+
+SPLAV_TEST(zeroValuesFollowTypes, "интерпретатор: нулевые значения по типу")
+{
+    const Execution execution = runChecked(context, R"(подключить ядро.консоль
+
+структ Точка
+{
+    х: ц32
+    видна: бул
+    имя: стр
+}
+
+функ вход()
+{
+    изм точка: Точка
+    изм ряд: [2]Точка
+    регион
+    {
+        срез = Регион.выделитьСрез(Точка, 2)
+        _ = консоль.печать(точка.х, " ", точка.видна, " [", точка.имя, "] ", ряд[1].х, " ", срез[1].х)
+    }
+}
+)");
+    context.expectEqual(execution.errors, std::string(), "ошибки");
+    context.expectEqual(execution.output, std::string("0 нет [] 0 0\n"), "вывод");
+}
+
 SPLAV_TEST(wrappingAndChecked, "интерпретатор: заворачивание и проверяемая арифметика")
 {
     const Execution execution = runSource(context, R"(подключить ядро.консоль

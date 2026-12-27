@@ -1122,6 +1122,7 @@ private:
     void maybeInstantiate(const FunctionInfo& function, const TypeContext& context,
         const std::vector<std::pair<std::string, SyntaxNodeView>>& comptimeParameters, const SyntaxNodeView& call)
     {
+        checkZeroedElements(function, context, comptimeParameters, call);
         if (function.builtin || !function.item.node(Block) || function.module == nullptr
             || function.module->kind != ModuleKind::Source)
         {
@@ -1174,6 +1175,71 @@ private:
             found->second->attach(factory);
         }
         return found->second.get();
+    }
+
+    void checkZeroedElements(const FunctionInfo& function, const TypeContext& context,
+        const std::vector<std::pair<std::string, SyntaxNodeView>>& comptimeParameters, const SyntaxNodeView& call)
+    {
+        if (!function.builtin || function.owner == nullptr || function.owner->key != nameKey("Регион")
+            || function.key != nameKey("выделитьСрез"))
+        {
+            return;
+        }
+        for (const auto& [key, parameter] : comptimeParameters)
+        {
+            const auto found = context.substitution.find(key);
+            if (found != context.substitution.end() && !zeroable(found->second))
+            {
+                reportNode(331, call,
+                    say("`выделитьСрез` заполняет срез нулевыми значениями, а у `",
+                        "`выделитьСрез` fills the slice with zero values, and `")
+                        + show(found->second) + say("` его нет", "` has none"));
+            }
+        }
+    }
+
+    bool zeroable(const TypePtr& type)
+    {
+        std::set<const TypeDecl*> visiting;
+        return zeroable(type, visiting);
+    }
+
+    bool zeroable(const TypePtr& type, std::set<const TypeDecl*>& visiting)
+    {
+        const TypePtr value = refined(type);
+        if (!value)
+        {
+            return true;
+        }
+        const auto all = [&](const std::vector<TypePtr>& items)
+        {
+            return std::all_of(
+                items.begin(), items.end(), [&](const TypePtr& item) { return zeroable(item, visiting); });
+        };
+        switch (value->kind)
+        {
+        case TypeKind::Reference:
+        case TypeKind::Pointer:
+        case TypeKind::Function:
+        case TypeKind::Never:
+        case TypeKind::Meta:
+            return false;
+        case TypeKind::Slice:
+            return value->builtin != SENTINEL;
+        case TypeKind::Array:
+            return zeroable(value->inner, visiting);
+        case TypeKind::Tuple:
+            return all(value->arguments);
+        case TypeKind::Named:
+            if (value->builtin == DYN_MARK || value->decl->kind != DeclKind::Struct)
+            {
+                return false;
+            }
+            return !visiting.insert(value->decl).second
+                || all(checkerFor(static_cast<SourceModule*>(value->decl->module))->fieldTypes(value));
+        default:
+            return true;
+        }
     }
 
     void instantiate(const FunctionInfo& function, const std::map<std::string, TypePtr>& bindings,
@@ -1790,6 +1856,13 @@ private:
             {
                 expectCompatible(value, declared, parts[valueIndex], parts.front());
             }
+        }
+        else if (declared && name && !zeroable(declared))
+        {
+            report(331, name->offset, static_cast<uint32_t>(name->text.size()),
+                say("у `", "`") + show(declared)
+                    + say("` нет нулевого значения: объявите привязку с начальным значением",
+                        "` has no zero value: give the binding an initial value"));
         }
         if (name)
         {
