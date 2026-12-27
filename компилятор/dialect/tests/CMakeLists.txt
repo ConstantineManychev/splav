@@ -8,6 +8,7 @@ if(NOT SPLAV_FILECHECK)
     add_llvm_executable(FileCheck "${SPLAV_FILECHECK_SOURCE}")
     llvm_update_compile_flags(FileCheck)
     target_link_libraries(FileCheck PRIVATE LLVMFileCheck LLVMSupport)
+    splav_link_pinned_llvm(FileCheck)
     set(SPLAV_FILECHECK "$<TARGET_FILE:FileCheck>")
 endif()
 
