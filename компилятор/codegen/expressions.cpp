@@ -47,6 +47,27 @@ arith::CmpIPredicate integerPredicate(tp::Operator operation, bool isSigned)
     }
 }
 
+class ExpandedType
+{
+public:
+    ExpandedType(std::set<std::string>& expanding, const TypePtr& type)
+        : types(expanding), name(type->kind == TypeKind::Named ? tp::typeName(type) : std::string())
+    {
+    }
+
+    ~ExpandedType()
+    {
+        types.erase(name);
+    }
+
+    ExpandedType(const ExpandedType&) = delete;
+    ExpandedType& operator=(const ExpandedType&) = delete;
+
+private:
+    std::set<std::string>& types;
+    std::string name;
+};
+
 arith::CmpFPredicate floatPredicate(tp::Operator operation)
 {
     switch (operation)
@@ -657,6 +678,30 @@ mlir::Value Emitter::compareScalars(tp::Operator operation, const TypePtr& type,
 
 mlir::Value Emitter::equalValues(mlir::Value left, mlir::Value right, const TypePtr& type, uint32_t offset)
 {
+    if (type && type->kind == TypeKind::Reference)
+    {
+        const TypePtr& referent = type->inner;
+        if (!isAggregate(referent))
+        {
+            left = load(requiredType(referent, offset), left);
+            right = load(requiredType(referent, offset), right);
+        }
+        return equalValues(left, right, referent, offset);
+    }
+    if (niche(type))
+    {
+        const mlir::Value empty = llvmir::ICmpOp::create(builder, location, llvmir::ICmpPredicate::eq, left, null());
+        const mlir::Value missing = llvmir::ICmpOp::create(builder, location, llvmir::ICmpPredicate::eq, right, null());
+        const mlir::Value same = arith::CmpIOp::create(builder, location, arith::CmpIPredicate::eq, empty, missing);
+        return conjunction(same, [&]
+        {
+            const mlir::Value result = allocateScalar(builder.getI1Type());
+            store(truth(true), result);
+            const mlir::Value filled = arith::XOrIOp::create(builder, location, empty, truth(true));
+            when(filled, [&] { store(equalValues(left, right, type->inner, offset), result); });
+            return load(builder.getI1Type(), result);
+        });
+    }
     if (!isAggregate(type))
     {
         const mlir::Type scalar = scalarType(type);
@@ -709,6 +754,12 @@ mlir::Value Emitter::equalValues(mlir::Value left, mlir::Value right, const Type
         const uint64_t count = step == 0 ? 0 : layout(type).size / step;
         return equalElements(left, right, word(count), type->inner, offset);
     }
+    if (type->kind == TypeKind::Named && !comparing.insert(tp::typeName(type)).second)
+    {
+        report(offset, "сравнение рекурсивного типа `" + tp::typeName(type) + "` пока не поддерживается бэкендом");
+        return truth(false);
+    }
+    const ExpandedType expanded(comparing, type);
     const tp::TypeEntry* info = entry(type);
     if (info != nullptr && !info->enumeration && !info->columns)
     {
@@ -779,6 +830,28 @@ mlir::Value Emitter::equalElements(
     return load(builder.getI1Type(), equal);
 }
 
+bool Emitter::unitVariant(const tp::Node& node)
+{
+    return node.op == tp::Op::Variant && node.children.empty();
+}
+
+mlir::Value Emitter::holdsVariant(mlir::Value value, const TypePtr& type, uint32_t index, uint32_t offset)
+{
+    if (niche(type))
+    {
+        const auto predicate = index == 0 ? llvmir::ICmpPredicate::eq : llvmir::ICmpPredicate::ne;
+        return llvmir::ICmpOp::create(builder, location, predicate, value, null());
+    }
+    const std::optional<Variants> shape = variants(type);
+    if (!shape)
+    {
+        report(offset, "сравнение `" + tp::typeName(type) + "` пока не поддерживается бэкендом");
+        return truth(false);
+    }
+    const mlir::Type tag = builder.getIntegerType(static_cast<unsigned>(shape->tagBytes * 8));
+    return arith::CmpIOp::create(builder, location, arith::CmpIPredicate::eq, load(tag, value), integer(tag, index));
+}
+
 mlir::Value Emitter::comparison(const tp::Node& node)
 {
     if (node.children.size() != 2 || !node.children.front().type)
@@ -789,6 +862,17 @@ mlir::Value Emitter::comparison(const tp::Node& node)
     const mlir::Value left = required(node.children[0]);
     const mlir::Value right = required(node.children[1]);
     const bool equality = node.operation == tp::Operator::Equal || node.operation == tp::Operator::NotEqual;
+    const bool leftUnit = unitVariant(node.children[0]);
+    if (equality && (leftUnit || unitVariant(node.children[1])))
+    {
+        const tp::Node& unit = node.children[leftUnit ? 0 : 1];
+        mlir::Value equal = holdsVariant(leftUnit ? right : left, type, unit.index, node.offset);
+        if (node.operation == tp::Operator::NotEqual)
+        {
+            equal = arith::XOrIOp::create(builder, location, equal, truth(true));
+        }
+        return equal;
+    }
     if (type->kind == TypeKind::Str && !equality)
     {
         const mlir::Value order = callRuntime("splav_rt_compare_text",
@@ -796,12 +880,13 @@ mlir::Value Emitter::comparison(const tp::Node& node)
         return arith::CmpIOp::create(
             builder, location, integerPredicate(node.operation, true), order, integer(builder.getI32Type(), 0));
     }
-    if (isAggregate(type))
+    if (isAggregate(type) || type->kind == TypeKind::Reference || niche(type))
     {
         if (!equality)
         {
             return unsupported(node, "порядок `" + tp::typeName(type) + "` пока не поддерживается бэкендом");
         }
+        comparing.clear();
         mlir::Value equal = equalValues(left, right, type, node.offset);
         if (node.operation == tp::Operator::NotEqual)
         {

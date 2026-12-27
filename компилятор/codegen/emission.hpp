@@ -115,6 +115,8 @@ private:
     mlir::Value checkedArithmetic(const tp::Node& node);
     mlir::Value negation(const tp::Node& node);
     mlir::Value comparison(const tp::Node& node);
+    static bool unitVariant(const tp::Node& node);
+    mlir::Value holdsVariant(mlir::Value value, const TypePtr& type, uint32_t index, uint32_t offset);
     mlir::Value compareScalars(tp::Operator operation, const TypePtr& type, mlir::Value left, mlir::Value right);
     mlir::Value equalValues(mlir::Value left, mlir::Value right, const TypePtr& type, uint32_t offset);
     mlir::Value equalElements(
@@ -183,6 +185,7 @@ private:
     std::vector<std::pair<const tp::Function*, mlir::func::FuncOp>> pending;
     std::vector<mlir::Value> slots;
     std::vector<Loop> loops;
+    std::set<std::string> comparing;
     std::vector<mlir::Value> regions;
     std::map<uint32_t, mlir::Value> regionCleanups;
     mlir::Value resultAddress;

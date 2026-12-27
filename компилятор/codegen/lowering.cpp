@@ -12,10 +12,12 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
+
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -45,6 +47,7 @@ public:
         for (func::FuncOp function : functions)
         {
             lower(blocksOf(function.getBody()), Targets{});
+            eraseUnreachable(function.getBody());
         }
     }
 
@@ -62,6 +65,39 @@ private:
         mlir::Block* exit = nullptr;
         std::vector<Loop> loops;
     };
+
+    static void eraseUnreachable(mlir::Region& region)
+    {
+        if (region.empty())
+        {
+            return;
+        }
+        std::set<mlir::Block*> reached;
+        std::vector<mlir::Block*> pending{&region.front()};
+        while (!pending.empty())
+        {
+            mlir::Block* block = pending.back();
+            pending.pop_back();
+            if (reached.insert(block).second)
+            {
+                pending.insert(pending.end(), block->succ_begin(), block->succ_end());
+            }
+        }
+        std::vector<mlir::Block*> dead;
+        for (mlir::Block* block : blocksOf(region))
+        {
+            if (!reached.contains(block))
+            {
+                block->dropAllReferences();
+                dead.push_back(block);
+            }
+        }
+        for (mlir::Block* block : dead)
+        {
+            block->dropAllDefinedValueUses();
+            block->erase();
+        }
+    }
 
     static std::vector<mlir::Block*> blocksOf(mlir::Region& region)
     {

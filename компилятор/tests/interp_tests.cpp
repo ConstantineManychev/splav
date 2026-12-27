@@ -307,6 +307,28 @@ SPLAV_TEST(keepsPlaceTypeOnAssignment, "интерпретатор: присва
     context.expectEqual(execution.output, std::string("-56 -56 44 да да\nда да\n"), "вывод");
 }
 
+SPLAV_TEST(keepsLoopConditionBinding, "интерпретатор: привязка `это` из условия `цикл` видна в теле")
+{
+    const Execution execution = runChecked(context, R"(подключить ядро.консоль
+
+функ вход()
+{
+    изм остаток: ?ц32 = 3
+    цикл остаток это Есть(значение)
+    {
+        _ = консоль.печать(значение)
+        если значение == 1
+        {
+            прервать
+        }
+        остаток = значение - 1
+    }
+}
+)");
+    context.expectEqual(execution.errors, std::string(), "ошибки");
+    context.expectEqual(execution.output, std::string("3\n2\n1\n"), "вывод");
+}
+
 SPLAV_TEST(wrappingAndChecked, "интерпретатор: заворачивание и проверяемая арифметика")
 {
     const Execution execution = runSource(context, R"(подключить ядро.консоль

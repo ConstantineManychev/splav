@@ -1977,13 +1977,10 @@ Flow Machine::execLoop(const SyntaxNodeView& statement)
     }
     for (;;)
     {
-        if (condition)
+        ScopeGuard guard(frame());
+        if (condition && !truth(eval(condition)))
         {
-            ScopeGuard guard(frame());
-            if (!truth(eval(condition)))
-            {
-                return Flow::Normal;
-            }
+            return Flow::Normal;
         }
         if (const std::optional<Flow> step = loopStep(execBlock(body), label))
         {
