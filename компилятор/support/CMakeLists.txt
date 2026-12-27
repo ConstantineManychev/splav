@@ -1,5 +1,6 @@
 add_library(splav_support STATIC
     file_io.cpp
+    number_text.cpp
     platform.cpp
     process.cpp
     utf8_path.cpp

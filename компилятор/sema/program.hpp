@@ -20,6 +20,8 @@ enum class ModuleKind
     CHeader,
 };
 
+struct Type;
+
 struct Module
 {
     std::string name;
@@ -30,6 +32,7 @@ struct Module
     std::vector<Diagnostic> syntax;
     bool library = false;
     bool resumed = false;
+    std::map<std::pair<uint32_t, const GreenNode*>, std::shared_ptr<const Type>> assigned;
 
     bool readable() const
     {

@@ -32,10 +32,16 @@ llvm_map_components_to_libnames(SPLAV_LLVM_LIBRARIES
 )
 
 add_library(splav_codegen STATIC
+    aggregates.cpp
     backend.cpp
     emitter.cpp
+    expressions.cpp
     linker.cpp
     lowering.cpp
+    memory.cpp
+    patterns.cpp
+    statements.cpp
+    types.cpp
 )
 target_include_directories(splav_codegen PUBLIC "${PROJECT_SOURCE_DIR}/компилятор")
 if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")

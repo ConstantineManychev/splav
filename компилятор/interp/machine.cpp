@@ -1,7 +1,9 @@
 #include "interp/machine.hpp"
 #include "interp/interpreter.hpp"
 
+#include "sema/facts.hpp"
 #include "sema/naming.hpp"
+#include "sema/types.hpp"
 #include "support/platform.hpp"
 #include "support/utf8_path.hpp"
 #include "syntax/diagnostic.hpp"
@@ -57,6 +59,50 @@ private:
     Frame& frame;
     size_t depth;
 };
+
+bool shallowerThan(const Value& value, const Type& type)
+{
+    if (type.kind != TypeKind::Optional)
+    {
+        return false;
+    }
+    if (value.kind != ValueKind::Optional)
+    {
+        return true;
+    }
+    return !value.items.empty() && type.inner && shallowerThan(*value.items.front(), *type.inner);
+}
+
+void wrapInOptional(Value& value)
+{
+    Cell payload = std::make_shared<Value>(std::move(value));
+    value = Value();
+    value.kind = ValueKind::Optional;
+    value.items.push_back(std::move(payload));
+}
+
+void giveNumber(Value& value, Number number)
+{
+    if ((value.kind != ValueKind::Integer && value.kind != ValueKind::Float) || value.number != Number::Untyped)
+    {
+        return;
+    }
+    if (value.kind == ValueKind::Integer && isFloatNumber(number))
+    {
+        value.kind = ValueKind::Float;
+        value.floating = integerToDouble(value.integer);
+        value.integer = WideInteger{};
+    }
+    if (value.kind == ValueKind::Float && !isFloatNumber(number))
+    {
+        return;
+    }
+    value.number = number;
+    if (number == Number::F32)
+    {
+        value.floating = static_cast<double>(static_cast<float>(value.floating));
+    }
+}
 
 bool isStatementKind(SyntaxKind kind)
 {
@@ -504,6 +550,72 @@ std::optional<Number> Machine::numberOf(
     return resolveNumber(type, module);
 }
 
+void Machine::conform(const Cell& cell, const TypePtr& type) const
+{
+    if (!cell || !type)
+    {
+        return;
+    }
+    Value& value = *cell;
+    switch (type->kind)
+    {
+    case TypeKind::Optional:
+        if (shallowerThan(value, *type))
+        {
+            wrapInOptional(value);
+        }
+        if (value.kind == ValueKind::Optional && !value.items.empty())
+        {
+            conform(value.items.front(), type->inner);
+        }
+        return;
+    case TypeKind::Integer:
+    case TypeKind::Float:
+        if (const std::optional<Number> number = numberNamed(type->builtin))
+        {
+            giveNumber(value, *number);
+        }
+        return;
+    case TypeKind::Tuple:
+        if (value.kind == ValueKind::Tuple)
+        {
+            for (size_t index = 0; index < value.items.size() && index < type->arguments.size(); ++index)
+            {
+                conform(value.items[index], type->arguments[index]);
+            }
+        }
+        return;
+    case TypeKind::Array:
+        if (value.kind == ValueKind::List)
+        {
+            for (size_t index = 0; index < listLength(value); ++index)
+            {
+                conform(listElement(value, index), type->inner);
+            }
+        }
+        return;
+    case TypeKind::Named:
+        if (value.kind == ValueKind::Enum && value.decl == resultType && !value.items.empty()
+            && value.variant < type->arguments.size())
+        {
+            conform(value.items.front(), type->arguments[value.variant]);
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+Cell Machine::conformed(const SyntaxNodeView& target, Cell value)
+{
+    const auto& assigned = frame().module->assigned;
+    if (const auto found = assigned.find(nodeKey(target)); found != assigned.end())
+    {
+        conform(value, found->second);
+    }
+    return value;
+}
+
 void Machine::coerce(
     const Cell& cell, const SyntaxNodeView& type, SourceModule* module, const std::vector<Local>* bindings)
 {
@@ -519,10 +631,7 @@ void Machine::coerce(
         const std::vector<SyntaxNodeView> inner = type.nodes();
         if (value.kind != ValueKind::Optional)
         {
-            Cell payload = std::make_shared<Value>(std::move(value));
-            value = Value();
-            value.kind = ValueKind::Optional;
-            value.items.push_back(std::move(payload));
+            wrapInOptional(value);
         }
         if (!value.items.empty() && !inner.empty())
         {
@@ -530,33 +639,33 @@ void Machine::coerce(
         }
         return;
     }
+    case TupleExpr:
+    {
+        const std::vector<SyntaxNodeView> parts = type.nodes();
+        if (value.kind == ValueKind::Tuple)
+        {
+            for (size_t index = 0; index < value.items.size() && index < parts.size(); ++index)
+            {
+                coerce(value.items[index], parts[index], module, bindings);
+            }
+        }
+        return;
+    }
     case NameExpr:
     {
-        if ((value.kind != ValueKind::Integer && value.kind != ValueKind::Float) || value.number != Number::Untyped)
+        if (value.kind != ValueKind::Integer && value.kind != ValueKind::Float)
         {
             return;
         }
-        const std::optional<Number> number = numberOf(type, module, bindings);
-        if (!number)
+        if (const std::optional<Number> number = numberOf(type, module, bindings))
         {
-            return;
-        }
-        if (value.kind == ValueKind::Integer && !isFloatNumber(*number))
-        {
-            if (!fits(value.integer, *number))
+            if (value.kind == ValueKind::Integer && value.number == Number::Untyped && !isFloatNumber(*number)
+                && !fits(value.integer, *number))
             {
                 panic("значение " + integerText(value.integer) + " не помещается в `" + std::string(numberName(*number))
                     + "`");
             }
-            value.number = *number;
-        }
-        else if (value.kind == ValueKind::Float && isFloatNumber(*number))
-        {
-            value.number = *number;
-            if (*number == Number::F32)
-            {
-                value.floating = static_cast<double>(static_cast<float>(value.floating));
-            }
+            giveNumber(value, *number);
         }
         return;
     }
@@ -1635,7 +1744,7 @@ Flow Machine::execAssign(const SyntaxNodeView& statement)
             Cell value = consume(eval(source));
             if (Cell* existing = findLocal(key))
             {
-                assignTo(*existing, std::move(value));
+                assignTo(*existing, conformed(target, std::move(value)));
             }
             else
             {
@@ -1650,7 +1759,7 @@ Flow Machine::execAssign(const SyntaxNodeView& statement)
             return Flow::Normal;
         }
         const Cell place = eval(target);
-        assignTo(place, consume(eval(source)));
+        assignTo(place, conformed(target, consume(eval(source))));
         return Flow::Normal;
     }
     const Cell place = eval(target);
@@ -1675,7 +1784,7 @@ void Machine::destructure(const SyntaxNodeView& target, const Cell& input)
         const std::string key = keyOf(*name);
         if (Cell* existing = findLocal(key))
         {
-            assignTo(*existing, consume(input));
+            assignTo(*existing, conformed(target, consume(input)));
         }
         else
         {
@@ -1995,7 +2104,7 @@ void Machine::forEachElement(const Cell& input, const std::function<bool(const C
     case ValueKind::Enum:
         if (const FunctionInfo* next = declarations.method(source->decl, "", "след"))
         {
-            const Cell holder = referenceCell(source);
+            const Cell holder = referenceCell(input->kind == ValueKind::Reference ? source : copyCell(source));
             for (;;)
             {
                 const Cell item = dereference(invoke(*next, holder, {}));
@@ -2008,6 +2117,11 @@ void Machine::forEachElement(const Cell& input, const std::function<bool(const C
                     return;
                 }
             }
+        }
+        if (const FunctionInfo* make = declarations.method(source->decl, "", "итер"))
+        {
+            forEachElement(invoke(*make, referenceCell(source), {}), visitor);
+            return;
         }
         break;
     default:

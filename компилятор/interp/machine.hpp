@@ -204,6 +204,8 @@ private:
     const TypeDecl* resolveDecl(const SyntaxNodeView& node, Module* module) const;
     std::optional<Number> resolveNumber(const SyntaxNodeView& node, Module* module) const;
     std::optional<Number> numberOf(const SyntaxNodeView& type, Module* module, const std::vector<Local>* bindings);
+    void conform(const Cell& cell, const TypePtr& type) const;
+    Cell conformed(const SyntaxNodeView& target, Cell value);
     void coerce(
         const Cell& cell, const SyntaxNodeView& type, Module* module, const std::vector<Local>* bindings = nullptr);
     const Prepared& prepare(const FunctionInfo& function);

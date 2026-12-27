@@ -181,7 +181,154 @@ private:
         {
             return characterCast(character);
         }
+        else if (auto truncated = llvm::dyn_cast<dialect::FloatToIntOp>(operation))
+        {
+            return floatToInteger(truncated);
+        }
+        else if (auto field = llvm::dyn_cast<dialect::FieldAddressOp>(operation))
+        {
+            replace(operation, bytesAfter(field.getBase(), constant(builder.getI64Type(), field.getOffset())));
+        }
+        else if (auto element = llvm::dyn_cast<dialect::ElementAddressOp>(operation))
+        {
+            return elementAddress(element);
+        }
+        else if (auto bounds = llvm::dyn_cast<dialect::SliceBoundsOp>(operation))
+        {
+            return sliceBounds(bounds);
+        }
+        else if (auto created = llvm::dyn_cast<dialect::RegionCreateOp>(operation))
+        {
+            replace(operation, callRuntime("splav_rt_region_create", {}, pointer()));
+        }
+        else if (auto released = llvm::dyn_cast<dialect::RegionReleaseOp>(operation))
+        {
+            panic("splav_rt_region_release", {released.getRegion()});
+            operation.erase();
+        }
+        else if (auto allocated = llvm::dyn_cast<dialect::RegionAllocateOp>(operation))
+        {
+            const mlir::Value stride = constant(builder.getI64Type(), allocated.getStride());
+            const mlir::Value alignment = constant(builder.getI64Type(), allocated.getAlignment());
+            replace(operation,
+                callRuntime("splav_rt_region_allocate",
+                    {allocated.getRegion(), allocated.getCount(), stride, alignment, text(allocated.getPlace())},
+                    pointer()));
+        }
         return nullptr;
+    }
+
+    mlir::Type pointer()
+    {
+        return llvmir::LLVMPointerType::get(context);
+    }
+
+    void replace(mlir::Operation& operation, mlir::Value value)
+    {
+        operation.getResult(0).replaceAllUsesWith(value);
+        operation.erase();
+    }
+
+    mlir::Value bytesAfter(mlir::Value base, mlir::Value bytes)
+    {
+        return llvmir::GEPOp::create(
+            builder, location, pointer(), builder.getI8Type(), base, llvm::ArrayRef<llvmir::GEPArg>{bytes});
+    }
+
+    mlir::Value callRuntime(llvm::StringRef name, llvm::ArrayRef<mlir::Value> arguments, mlir::Type result)
+    {
+        auto target = module.lookupSymbol<llvmir::LLVMFuncOp>(name);
+        if (!target)
+        {
+            llvm::SmallVector<mlir::Type> types;
+            for (const mlir::Value argument : arguments)
+            {
+                types.push_back(argument.getType());
+            }
+            mlir::OpBuilder::InsertionGuard guard(builder);
+            builder.setInsertionPointToStart(module.getBody());
+            target = llvmir::LLVMFuncOp::create(builder, location, name, llvmir::LLVMFunctionType::get(result, types));
+        }
+        return llvmir::CallOp::create(builder, location, target, arguments).getResult();
+    }
+
+    mlir::Block* elementAddress(dialect::ElementAddressOp operation)
+    {
+        const mlir::Value index = operation.getIndex();
+        const mlir::Value length = operation.getLength();
+        const std::string place = operation.getPlace().str();
+        const mlir::Value outside = compare(arith::CmpIPredicate::uge, index, length);
+        guard(outside, [&] { panic("splav_rt_panic_index", {index, length, text(place)}); });
+        builder.setInsertionPoint(operation);
+        const mlir::Value stride = constant(builder.getI64Type(), operation.getStride());
+        const mlir::Value bytes = arith::MulIOp::create(builder, location, index, stride);
+        mlir::Block* rest = operation->getBlock();
+        replace(*operation.getOperation(), bytesAfter(operation.getBase(), bytes));
+        return rest;
+    }
+
+    mlir::Block* sliceBounds(dialect::SliceBoundsOp operation)
+    {
+        const mlir::Value from = operation.getFrom();
+        const mlir::Value to = operation.getTo();
+        const mlir::Value length = operation.getLength();
+        const std::string place = operation.getPlace().str();
+        const mlir::Value reversed = compare(arith::CmpIPredicate::ugt, from, to);
+        const mlir::Value beyond = compare(arith::CmpIPredicate::ugt, to, length);
+        const mlir::Value outside = arith::OrIOp::create(builder, location, reversed, beyond);
+        mlir::Block* rest = guard(outside, [&] { panic("splav_rt_panic_bounds", {from, to, length, text(place)}); });
+        operation.erase();
+        return rest;
+    }
+
+    mlir::Value realConstant(double value)
+    {
+        return arith::ConstantOp::create(builder, location, builder.getF64FloatAttr(value));
+    }
+
+    mlir::Block* floatToInteger(dialect::FloatToIntOp operation)
+    {
+        const mlir::Value value = operation.getValue();
+        const bool targetSigned = operation.getTargetSigned();
+        const bool single = operation.getSingle();
+        const std::string type = operation.getTypeName().str();
+        const std::string place = operation.getPlace().str();
+        const mlir::Type target = operation.getResult().getType();
+        const unsigned bits = target.getIntOrFloatBitWidth();
+        const mlir::Value truncated = llvmir::FTruncOp::create(builder, location, value);
+        const mlir::Value size = llvmir::FAbsOp::create(builder, location, truncated);
+        const mlir::Value finite = arith::CmpFOp::create(
+            builder, location, arith::CmpFPredicate::OLT, size, realConstant(18446744073709551616.0));
+        const mlir::Value broken = arith::XOrIOp::create(builder, location, finite, constant(builder.getI1Type(), 1));
+        guard(broken, [&] { panic("splav_rt_panic_float_range", {value, word(single), text(type), text(place)}); });
+        builder.setInsertionPoint(operation);
+        const mlir::Value magnitude = arith::FPToUIOp::create(builder, location, builder.getI64Type(), size);
+        const mlir::Value below =
+            arith::CmpFOp::create(builder, location, arith::CmpFPredicate::OLT, truncated, realConstant(0.0));
+        const mlir::Value nonzero = compare(arith::CmpIPredicate::ne, magnitude, constant(builder.getI64Type(), 0));
+        const mlir::Value negative = arith::AndIOp::create(builder, location, below, nonzero);
+        const uint64_t half = uint64_t{1} << (bits - 1);
+        const uint64_t largest = targetSigned ? half - 1 : bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
+        const uint64_t lowest = targetSigned ? half : 0;
+        const mlir::Value limit = arith::SelectOp::create(builder, location, negative,
+            constant(builder.getI64Type(), lowest), constant(builder.getI64Type(), largest));
+        const mlir::Value failed = compare(arith::CmpIPredicate::ugt, magnitude, limit);
+        guard(failed, [&]
+        {
+            const mlir::Value flag = arith::ExtUIOp::create(builder, location, builder.getI32Type(), negative);
+            panic("splav_rt_panic_cast_magnitude", {magnitude, flag, text(type), text(place)});
+        });
+        builder.setInsertionPoint(operation);
+        const mlir::Value mirrored =
+            arith::SubIOp::create(builder, location, constant(builder.getI64Type(), 0), magnitude);
+        mlir::Value result = arith::SelectOp::create(builder, location, negative, mirrored, magnitude);
+        if (bits < 64)
+        {
+            result = arith::TruncIOp::create(builder, location, target, result);
+        }
+        mlir::Block* rest = operation->getBlock();
+        replace(*operation.getOperation(), result);
+        return rest;
     }
 
     void jump(mlir::Operation& operation, mlir::Block* target)

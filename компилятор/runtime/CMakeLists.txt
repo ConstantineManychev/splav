@@ -1,6 +1,7 @@
 add_library(splav_rt STATIC
     runtime.cpp
     "${PROJECT_SOURCE_DIR}/компилятор/support/file_io.cpp"
+    "${PROJECT_SOURCE_DIR}/компилятор/support/number_text.cpp"
     "${PROJECT_SOURCE_DIR}/компилятор/support/platform.cpp"
 )
 target_include_directories(splav_rt PRIVATE "${PROJECT_SOURCE_DIR}/компилятор")

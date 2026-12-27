@@ -1870,6 +1870,15 @@ private:
         }
     }
 
+    void noteAssigned(const SyntaxNodeView& target, const TypePtr& type)
+    {
+        const TypePtr known = refined(type);
+        if (isKnown(known))
+        {
+            module.assigned.try_emplace(nodeKey(target), known);
+        }
+    }
+
     void checkAssignment(const SyntaxNodeView& statement)
     {
         const std::vector<SyntaxNodeView> parts = statement.nodes();
@@ -1902,6 +1911,7 @@ private:
                 const TypePtr type = existing->type;
                 if (plain)
                 {
+                    noteAssigned(target, type);
                     expectCompatible(infer(parts[1], type), type, parts[1], SyntaxNodeView());
                 }
                 else
@@ -1933,6 +1943,7 @@ private:
             return;
         }
         const TypePtr type = infer(target, unknownType());
+        noteAssigned(target, type);
         expectCompatible(infer(parts[1], type), type, parts[1], SyntaxNodeView());
     }
 
@@ -1994,6 +2005,7 @@ private:
                 if (const LocalInfo* existing = local(nameKey(name->text)))
                 {
                     noteName(target, NameFact{NameKind::Local, existing->declared, nullptr, nullptr, {}, {}, {}});
+                    noteAssigned(target, existing->type);
                     expectCompatible(value, existing->type, target, SyntaxNodeView());
                 }
                 else
@@ -2434,6 +2446,12 @@ private:
         if (expected->kind == TypeKind::Named && expected->builtin == DYN_MARK)
         {
             return true;
+        }
+        const bool wrappable =
+            actual->kind == TypeKind::LiteralInteger || actual->kind == TypeKind::LiteralFloat || actualParameter;
+        if (wrappable && expected->kind == TypeKind::Optional)
+        {
+            return compatible(actual, expected->inner);
         }
         if (actualParameter || expectedParameter)
         {
@@ -3612,23 +3630,8 @@ private:
             }
             return builtinType("бул");
         case MembershipExpr:
-        {
-            const std::vector<SyntaxNodeView> parts = node.nodes();
-            std::vector<TypePtr> operands;
-            for (const SyntaxNodeView& child : parts)
-            {
-                operands.push_back(infer(child, unknownType()));
-            }
-            if (parts.size() == 2 && parts.back().kind() == RangeExpr)
-            {
-                for (const SyntaxNodeView& bound : parts.back().nodes())
-                {
-                    settleLiteral(bound, operands.front());
-                    settleLiteral(parts.front(), seen(bound));
-                }
-            }
+            checkMembership(node);
             return builtinType("бул");
-        }
         case IsExpr:
         {
             const std::vector<SyntaxNodeView> parts = node.nodes();
@@ -5206,6 +5209,46 @@ private:
             && !implementsKey(receiver, trait))
         {
             reportMissingTrait(receiver, operatorSign(kind), trait, node);
+        }
+    }
+
+    void checkMembership(const SyntaxNodeView& node)
+    {
+        const std::vector<SyntaxNodeView> parts = node.nodes();
+        std::vector<TypePtr> operands;
+        for (const SyntaxNodeView& child : parts)
+        {
+            operands.push_back(infer(child, unknownType()));
+        }
+        if (parts.size() != 2)
+        {
+            return;
+        }
+        const TypePtr value = valueOf(operands.front());
+        const TypePtr collection = valueOf(operands.back());
+        if (parts.back().kind() == RangeExpr)
+        {
+            for (const SyntaxNodeView& bound : parts.back().nodes())
+            {
+                settleLiteral(bound, value);
+                settleLiteral(parts.front(), seen(bound));
+                const TypePtr limit = valueOf(seen(bound));
+                if (isNumeric(value) && isNumeric(limit) && value->builtin != limit->builtin)
+                {
+                    reportConversion(value, limit, bound);
+                }
+            }
+            return;
+        }
+        if (!collection || (collection->kind != TypeKind::Array && collection->kind != TypeKind::Slice))
+        {
+            return;
+        }
+        const TypePtr element = valueOf(collection->inner);
+        settleLiteral(parts.front(), element);
+        if (isNumeric(value) && isNumeric(element) && value->builtin != element->builtin)
+        {
+            reportConversion(element, value, parts.front());
         }
     }
 

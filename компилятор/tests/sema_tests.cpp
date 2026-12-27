@@ -508,6 +508,32 @@ SPLAV_TEST(checksGenericEdges, "типы: ограничения, `дин`, от
         "отчёты");
 }
 
+SPLAV_TEST(checksMembershipTypes, "типы: стороны `в` одного типа, литерал берёт тип соседа")
+{
+    Program program(context.root(), context.root() / pathFromUtf8("библиотека"));
+    const std::string source = R"(функ вход()
+{
+    х: ц32 = 5
+    а: ц64 = 1
+    ряд = [2]ц8{1, 2}
+    _ = х в 1..10
+    _ = 5 в ряд
+    _ = 5 в а..10
+    _ = х в а..10
+    _ = х в ряд
+}
+)";
+    Module* module = program.loadSource(source, "проба");
+    context.expectEqual(reportedFor(program, module, context.root(), false),
+        std::string("9:13 ошибка С0304 «а»: `ц32` и `ц64` — разные типы, а неявных преобразований нет: напишите `а как "
+                    "ц32`\n"
+                    "9:16 ошибка С0304 «10»: `ц32` и `ц64` — разные типы, а неявных преобразований нет: напишите `10 "
+                    "как ц32`\n"
+                    "10:9 ошибка С0304 «х»: `ц8` и `ц32` — разные типы, а неявных преобразований нет: напишите `х как "
+                    "ц8`"),
+        "отчёты");
+}
+
 SPLAV_TEST(checksCompositeTypes, "типы: составные типы, литералы, нагрузка вариантов и функции-значения")
 {
     Program program(context.root(), context.root() / pathFromUtf8("библиотека"));

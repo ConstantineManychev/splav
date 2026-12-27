@@ -715,6 +715,10 @@ private:
             {
                 built.children.push_back(expression(part));
             }
+            if (built.children.size() == 2)
+            {
+                matchMembershipTypes(built.children.front(), built.children.back());
+            }
             return built;
         }
         case IsExpr:
@@ -1145,6 +1149,10 @@ private:
         case CalleeKind::Intrinsic:
         {
             Node built = make(Op::Intrinsic, typeOf(node), node, fact->name);
+            if (const std::optional<SyntaxToken> method = callee.token(Identifier))
+            {
+                built.offset = method->offset;
+            }
             built.children.push_back(deref(expression(callee.child(0))));
             for (Node& argument : arguments(values, fact))
             {
@@ -1322,6 +1330,32 @@ private:
         built.children.push_back(std::move(left));
         built.children.push_back(std::move(right));
         return built;
+    }
+
+    static void matchMembershipTypes(Node& value, Node& collection)
+    {
+        const TypePtr sought = stripReferences(value.type);
+        if (collection.op == Op::Range)
+        {
+            for (Node& bound : collection.children)
+            {
+                if (bound.op == Op::Literal && value.op != Op::Literal)
+                {
+                    bound.type = sought;
+                }
+                else if (value.op == Op::Literal && bound.op != Op::Literal)
+                {
+                    value.type = bound.type;
+                }
+            }
+            return;
+        }
+        const TypePtr sequence = stripReferences(collection.type);
+        if (value.op == Op::Literal && sequence
+            && (sequence->kind == TypeKind::Array || sequence->kind == TypeKind::Slice))
+        {
+            value.type = stripReferences(sequence->inner);
+        }
     }
 
     Node binary(const SyntaxNodeView& node)

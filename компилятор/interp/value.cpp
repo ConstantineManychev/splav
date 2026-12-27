@@ -1,5 +1,7 @@
 #include "interp/value.hpp"
 
+#include "support/number_text.hpp"
+
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -247,19 +249,7 @@ std::string integerText(const WideInteger& value)
 
 std::string floatText(double value, Number number)
 {
-    if (std::isnan(value))
-    {
-        return "NaN";
-    }
-    if (std::isinf(value))
-    {
-        return value < 0 ? "-inf" : "inf";
-    }
-    std::array<char, 64> buffer{};
-    const std::to_chars_result result = number == Number::F32
-        ? std::to_chars(buffer.data(), buffer.data() + buffer.size(), static_cast<float>(value))
-        : std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
-    return std::string(buffer.data(), result.ptr);
+    return splav::floatText(value, number == Number::F32);
 }
 
 Cell makeCell(Value value)

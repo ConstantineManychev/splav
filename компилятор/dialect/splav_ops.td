@@ -89,6 +89,60 @@ def CharCastOp : SplavOp<"to_char">
     let assemblyFormat = "$value attr-dict `:` type($value)";
 }
 
+def FloatToIntOp : SplavOp<"float_to_int">
+{
+    let summary = "Приведение вещественного к целому с ловушкой вне диапазона";
+    let arguments = (ins F64:$value, BoolAttr:$target_signed, BoolAttr:$single, StrAttr:$type_name,
+        StrAttr:$place);
+    let results = (outs AnySignlessInteger:$result);
+    let assemblyFormat = "$value attr-dict `->` type($result)";
+}
+
+def FieldAddressOp : SplavOp<"field_address">
+{
+    let summary = "Адрес поля структуры или нагрузки варианта";
+    let arguments = (ins AnyType:$base, I64Attr:$offset, StrAttr:$field);
+    let results = (outs AnyType:$result);
+    let assemblyFormat = "$base attr-dict `:` type($base) `->` type($result)";
+}
+
+def ElementAddressOp : SplavOp<"element_address">
+{
+    let summary = "Адрес элемента массива или среза с проверкой границ";
+    let arguments = (ins AnyType:$base, I64:$index, I64:$length, I64Attr:$stride, StrAttr:$place);
+    let results = (outs AnyType:$result);
+    let assemblyFormat = "$base `,` $index `,` $length attr-dict `:` type($base) `->` type($result)";
+}
+
+def SliceBoundsOp : SplavOp<"slice_bounds">
+{
+    let summary = "Проверка границ среза";
+    let arguments = (ins I64:$from, I64:$to, I64:$length, StrAttr:$place);
+    let assemblyFormat = "$from `,` $to `,` $length attr-dict";
+}
+
+def RegionCreateOp : SplavOp<"region_create">
+{
+    let summary = "Новая арена";
+    let results = (outs AnyType:$region);
+    let assemblyFormat = "attr-dict `->` type($region)";
+}
+
+def RegionReleaseOp : SplavOp<"region_release">
+{
+    let summary = "Освобождение арены целиком";
+    let arguments = (ins AnyType:$region);
+    let assemblyFormat = "$region attr-dict `:` type($region)";
+}
+
+def RegionAllocateOp : SplavOp<"region_allocate">
+{
+    let summary = "Обнулённая память в арене";
+    let arguments = (ins AnyType:$region, I64:$count, I64Attr:$stride, I64Attr:$alignment, StrAttr:$place);
+    let results = (outs AnyType:$result);
+    let assemblyFormat = "$region `,` $count attr-dict `:` type($region) `->` type($result)";
+}
+
 def IfOp : SplavOp<"if">
 {
     let summary = "Структурное ветвление с выходами из цикла и функции";
