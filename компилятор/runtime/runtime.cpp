@@ -1,0 +1,136 @@
+#include "runtime/runtime.hpp"
+
+#include "support/file_io.hpp"
+#include "support/platform.hpp"
+
+#include <cstdlib>
+#include <string>
+
+namespace
+{
+
+constexpr int PANIC_EXIT_CODE = 101;
+constexpr std::uint32_t STANDARD_ERROR = 2;
+
+std::string line;
+
+std::string number(std::uint64_t bits, std::uint32_t isSigned)
+{
+    return isSigned != 0 ? std::to_string(static_cast<std::int64_t>(bits)) : std::to_string(bits);
+}
+
+[[noreturn]] void panic(const std::string& message, const char* place)
+{
+    splav::writeStandardError("паника: " + message + "\n  в " + place + "\n");
+    std::exit(PANIC_EXIT_CODE);
+}
+
+void appendCharacter(std::uint32_t code)
+{
+    const auto append = [](std::uint32_t byte) { line.push_back(static_cast<char>(byte)); };
+    if (code < 0x80)
+    {
+        append(code);
+        return;
+    }
+    if (code < 0x800)
+    {
+        append(0xC0 | (code >> 6));
+    }
+    else
+    {
+        if (code < 0x10000)
+        {
+            append(0xE0 | (code >> 12));
+        }
+        else
+        {
+            append(0xF0 | (code >> 18));
+            append(0x80 | ((code >> 12) & 0x3F));
+        }
+        append(0x80 | ((code >> 6) & 0x3F));
+    }
+    append(0x80 | (code & 0x3F));
+}
+
+}
+
+extern "C"
+{
+    void splav_rt_start()
+    {
+        splav::prepareStandardStreams();
+    }
+
+    void splav_rt_print_signed(std::int64_t value)
+    {
+        line += std::to_string(value);
+    }
+
+    void splav_rt_print_unsigned(std::uint64_t value)
+    {
+        line += std::to_string(value);
+    }
+
+    void splav_rt_print_bool(std::uint32_t value)
+    {
+        line += value != 0 ? "да" : "нет";
+    }
+
+    void splav_rt_print_char(std::uint32_t value)
+    {
+        appendCharacter(value);
+    }
+
+    void splav_rt_print_text(const char* data, std::uint64_t size)
+    {
+        line.append(data, static_cast<std::size_t>(size));
+    }
+
+    void splav_rt_print_end(std::uint32_t stream)
+    {
+        line.push_back('\n');
+        if (stream == STANDARD_ERROR)
+        {
+            splav::writeStandardError(line);
+        }
+        else
+        {
+            splav::writeStandardOutput(line);
+        }
+        line.clear();
+    }
+
+    void splav_rt_panic_overflow(std::uint64_t left, std::uint64_t right, std::uint32_t isSigned, const char* operation,
+        const char* type, const char* place)
+    {
+        panic("переполнение `" + std::string(type) + "`: " + number(left, isSigned) + " " + operation + " "
+                + number(right, isSigned),
+            place);
+    }
+
+    void splav_rt_panic_zero(const char* place)
+    {
+        panic("деление на ноль", place);
+    }
+
+    void splav_rt_panic_shift(std::uint64_t amount, std::uint32_t isSigned, const char* type, const char* place)
+    {
+        panic("сдвиг на " + number(amount, isSigned) + " бит для `" + type + "`", place);
+    }
+
+    void splav_rt_panic_negate(std::uint64_t value, std::uint32_t isSigned, const char* type, const char* place)
+    {
+        panic("переполнение `" + std::string(type) + "`: -" + number(value, isSigned), place);
+    }
+
+    void splav_rt_panic_cast(std::uint64_t value, std::uint32_t isSigned, const char* type, const char* place)
+    {
+        panic("`как " + std::string(type) + "`: значение " + number(value, isSigned) + " не помещается", place);
+    }
+
+    void splav_rt_panic_char(std::uint64_t value, std::uint32_t isSigned, const char* place)
+    {
+        panic("`как сим`: " + number(value, isSigned) + " — не скалярное значение Юникода", place);
+    }
+}

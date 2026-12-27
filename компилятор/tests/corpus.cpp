@@ -27,6 +27,7 @@ constexpr std::array CORPUS_DIRECTORIES = {
     CorpusDirectory{"корпус/частицы"},
     CorpusDirectory{"корпус/ecs"},
     CorpusDirectory{"корпус/сжать"},
+    CorpusDirectory{"корпус/исполнение", false, true},
     CorpusDirectory{"корпус/злые"},
     CorpusDirectory{"корпус/злые-сочетания"},
     CorpusDirectory{"корпус/злые-синтаксис", true},

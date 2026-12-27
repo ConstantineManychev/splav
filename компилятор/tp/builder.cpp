@@ -705,7 +705,9 @@ private:
             {
                 source = deref(std::move(source));
             }
-            return wrap(Op::Cast, type, std::move(source));
+            Node built = wrap(Op::Cast, type, std::move(source));
+            built.offset = node.offset();
+            return built;
         }
         case PrefixExpr:
             return prefix(node);
@@ -1259,6 +1261,7 @@ private:
                 right = coerce(std::move(right), optional);
             }
             Node built = make(Op::Binary, optional, node);
+            built.offset = operation.offset;
             built.operation = operatorOf(operation.kind);
             built.children.push_back(std::move(left));
             built.children.push_back(std::move(right));
@@ -1291,6 +1294,7 @@ private:
             retype(right, builtinType("н32"));
         }
         Node built = make(Op::Binary, type, node);
+        built.offset = operation.offset;
         built.operation = operatorOf(operation.kind);
         built.children.push_back(std::move(left));
         built.children.push_back(std::move(right));
@@ -1496,7 +1500,9 @@ private:
                 retype(inner, type);
             }
             const TypePtr negated = inner.type;
-            return wrap(Op::Negate, negated, std::move(inner));
+            Node built = wrap(Op::Negate, negated, std::move(inner));
+            built.offset = node.offset();
+            return built;
         }
         if (node.hasToken(Star))
         {
@@ -2300,6 +2306,7 @@ private:
                 retype(source, place.type);
             }
             Node built = make(Op::CompoundAssign, voidType(), node);
+            built.offset = operators.front().offset;
             built.operation = operatorOf(compoundOperation(operators.front().kind).value_or(operators.front().kind));
             built.children.push_back(std::move(place));
             built.children.push_back(std::move(source));

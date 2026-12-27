@@ -194,6 +194,8 @@ private:
     Cell* findLocal(const std::string& key);
     void bindLocal(const std::string& key, Cell cell);
     Cell consume(const Cell& cell) const;
+    Cell snapshot(const Cell& cell) const;
+    bool notANumber(const Cell& cell) const;
     void assignTo(const Cell& place, Cell value) const;
 
     std::pair<const Entry*, Module*> lookup(Module* module, const std::string& key) const;

@@ -1,6 +1,7 @@
 add_library(splav_support STATIC
     file_io.cpp
     platform.cpp
+    process.cpp
     utf8_path.cpp
 )
 target_include_directories(splav_support PUBLIC "${PROJECT_SOURCE_DIR}/компилятор")

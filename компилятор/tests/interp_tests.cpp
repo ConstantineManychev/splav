@@ -148,6 +148,31 @@ SPLAV_TEST(overflowTraps, "интерпретатор: переполнение 
         execution.errors, std::string("паника: переполнение `н8`: 255 + 1\n  в проба:6:14\n"), "сообщение паники");
 }
 
+SPLAV_TEST(operandsInWrittenOrder, "интерпретатор: операнды читаются в порядке записи")
+{
+    const Execution execution = runSource(context, R"(подключить ядро.консоль
+
+функ поднять(х: &изм ц32) -> ц32
+{
+    *х = 100
+    возврат 1
+}
+
+функ вход()
+{
+    изм х: ц32 = 1
+    сумма = х + поднять(&изм х)
+    изм у: ц32 = 1
+    у += поднять(&изм у)
+    изм нч: в64 = 0.0
+    нч = нч / нч
+    _ = консоль.печать(сумма, " ", у, " ", нч <= 1.0, " ", нч >= 1.0, " ", нч < 1.0, " ", нч != нч)
+}
+)");
+    context.expectEqual(execution.code, 0, "код выхода");
+    context.expectEqual(execution.output, std::string("2 101 нет нет нет да\n"), "вывод");
+}
+
 SPLAV_TEST(wrappingAndChecked, "интерпретатор: заворачивание и проверяемая арифметика")
 {
     const Execution execution = runSource(context, R"(подключить ядро.консоль

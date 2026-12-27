@@ -388,6 +388,21 @@ Cell Machine::consume(const Cell& cell) const
     return copyCell(cell);
 }
 
+Cell Machine::snapshot(const Cell& cell) const
+{
+    switch (cell->kind)
+    {
+    case ValueKind::Bool:
+    case ValueKind::Integer:
+    case ValueKind::Float:
+    case ValueKind::Char:
+    case ValueKind::Str:
+        return copyCell(cell);
+    default:
+        return cell;
+    }
+}
+
 void Machine::assignTo(const Cell& place, Cell value) const
 {
     const Cell& target =
@@ -2549,7 +2564,7 @@ Cell Machine::call(const SyntaxNodeView& node)
         values.reserve(argumentNodes.size());
         for (const SyntaxNodeView& argument : argumentNodes)
         {
-            values.push_back(eval(argument));
+            values.push_back(snapshot(eval(argument)));
         }
         return values;
     };
@@ -2804,7 +2819,7 @@ Cell Machine::binary(const SyntaxNodeView& node)
             pending = token;
             return;
         }
-        const Cell operand = eval(child);
+        const Cell operand = snapshot(eval(child));
         if (!accumulator)
         {
             accumulator = operand;
@@ -3060,9 +3075,13 @@ Cell Machine::comparison(const SyntaxNodeView& node)
             break;
         }
     }
-    const Cell left = eval(node.child(0));
-    const Cell right = eval(node.child(1));
+    const Cell left = snapshot(eval(node.child(0)));
+    const Cell right = snapshot(eval(node.child(1)));
     currentOffset = node.offset();
+    if (operation != EqEq && operation != NotEq && (notANumber(left) || notANumber(right)))
+    {
+        return boolCell(false);
+    }
     switch (operation)
     {
     case EqEq:
@@ -3145,8 +3164,19 @@ Cell Machine::membership(const SyntaxNodeView& node)
     return boolCell(node.hasToken(KwNot) ? !found : found);
 }
 
+bool Machine::notANumber(const Cell& cell) const
+{
+    const Value& value = *dereference(cell);
+    return value.kind == ValueKind::Float && std::isnan(value.floating);
+}
+
 bool Machine::inRange(const Value& bounds, const Cell& value) const
 {
+    if (notANumber(value) || (bounds.items[0] && notANumber(bounds.items[0]))
+        || (bounds.items[1] && notANumber(bounds.items[1])))
+    {
+        return false;
+    }
     if (bounds.items[0] && compare(value, bounds.items[0]) < 0)
     {
         return false;

@@ -4,13 +4,25 @@ on:
   push:
     branches: [main]
     paths:
-      - "компилятор/dialect/**"
+      - "компилятор/**"
+      - "библиотека/**"
+      - "корпус/**"
+      - "грамматика/**"
+      - "модель/**"
       - "cmake/**"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
       - ".github/workflows/mlir.yml"
   pull_request:
     paths:
-      - "компилятор/dialect/**"
+      - "компилятор/**"
+      - "библиотека/**"
+      - "корпус/**"
+      - "грамматика/**"
+      - "модель/**"
       - "cmake/**"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
       - ".github/workflows/mlir.yml"
   schedule:
     - cron: "17 3 * * 1"
@@ -27,8 +39,8 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
-  dialect:
-    name: dialect (${{ matrix.name }})
+  backend:
+    name: backend (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:

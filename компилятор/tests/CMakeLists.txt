@@ -1,4 +1,5 @@
 splav_add_executable(splav_tests
+    codegen_tests.cpp
     corpus.cpp
     format_tests.cpp
     interp_tests.cpp
@@ -11,7 +12,7 @@ splav_add_executable(splav_tests
     tp_tests.cpp
     unicode_tests.cpp
 )
-target_link_libraries(splav_tests PRIVATE splav_support splav_unicode splav_syntax splav_sema splav_interp splav_format splav_tp splav_lsp)
+target_link_libraries(splav_tests PRIVATE splav_support splav_unicode splav_syntax splav_sema splav_interp splav_format splav_tp splav_lsp splav_mangle)
 
 add_test(NAME юнит COMMAND splav_tests "--корень=${PROJECT_SOURCE_DIR}")
 
@@ -39,6 +40,14 @@ if(Python3_Interpreter_FOUND)
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     )
     set_tests_properties(оракул PROPERTIES ENVIRONMENT "PYTHONUTF8=1" LABELS "python")
+
+    if(SPLAV_ENABLE_MLIR)
+        add_test(NAME сверка-исполнения
+            COMMAND Python3::Interpreter компилятор/tests/сверка_исполнения.py "--сплав=$<TARGET_FILE:splav>"
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        )
+        set_tests_properties(сверка-исполнения PROPERTIES ENVIRONMENT "PYTHONUTF8=1" LABELS "python")
+    endif()
 
     foreach(check IN LISTS SPLAV_PYTHON_CHECKS)
         string(REPLACE "|" ";" parts "${check}")
