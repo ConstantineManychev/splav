@@ -293,7 +293,8 @@ Layout Machine::layoutOf(const Cell& typeCell)
     {
         return *builtin;
     }
-    const bool erasedPointee = type.name == "*" && !type.items.empty() && dereference(type.items.front())->name == "&дин";
+    const bool erasedPointee =
+        type.name == "*" && !type.items.empty() && dereference(type.items.front())->name == "&дин";
     if (type.name == "[]" || type.name == "&дин" || type.name == "&функ" || erasedPointee)
     {
         return FAT_POINTER;

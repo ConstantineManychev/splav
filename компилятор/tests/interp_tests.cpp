@@ -385,6 +385,38 @@ SPLAV_TEST(usesOwnComparisons, "интерпретатор: пользовате
     context.expectEqual(execution.output, std::string("да нет да да нет\nнет да Вектор(-1, 2)\n"), "вывод");
 }
 
+SPLAV_TEST(sizesErasedPointersAsTwoWords, "интерпретатор: `компил_инфо` считает `*дин` и `Уник(дин)` за два слова")
+{
+    const Execution execution = runChecked(context, R"(подключить ядро.консоль
+
+откр типаж Ф
+{
+    функ площадь(&сам) -> ц64
+}
+
+структ Держатель
+{
+    коробка: Уник(дин Ф)
+    ссылка: *дин Ф
+    тонкий: *ц32
+}
+
+функ вход()
+{
+    выбор компил_инфо(Держатель)
+    {
+        ИнфоТипа.Структура(инфо) =>
+        {
+            _ = консоль.печать(инфо.размер, " ", инфо.поля[1].смещение, " ", инфо.поля[2].смещение)
+        }
+        _ => {}
+    }
+}
+)");
+    context.expectEqual(execution.errors, std::string(), "ошибки");
+    context.expectEqual(execution.output, std::string("40 16 32\n"), "вывод");
+}
+
 SPLAV_TEST(wrappingAndChecked, "интерпретатор: заворачивание и проверяемая арифметика")
 {
     const Execution execution = runSource(context, R"(подключить ядро.консоль
