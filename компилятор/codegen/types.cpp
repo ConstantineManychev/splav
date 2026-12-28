@@ -32,7 +32,19 @@ bool Emitter::isVoid(const TypePtr& type)
 bool Emitter::niche(const TypePtr& type)
 {
     return type && type->kind == TypeKind::Optional && type->inner
-        && (type->inner->kind == TypeKind::Reference || type->inner->kind == TypeKind::Function);
+        && ((type->inner->kind == TypeKind::Reference && !fatReference(type->inner->inner))
+            || type->inner->kind == TypeKind::Function);
+}
+
+bool Emitter::fatNiche(const TypePtr& type)
+{
+    return type && type->kind == TypeKind::Optional && type->inner && type->inner->kind == TypeKind::Reference
+        && fatReference(type->inner->inner);
+}
+
+bool Emitter::isClosureReference(const TypePtr& type)
+{
+    return type && type->kind == TypeKind::Reference && type->inner && type->inner->kind == TypeKind::Function;
 }
 
 bool Emitter::isAggregate(const TypePtr& type)
@@ -48,12 +60,23 @@ bool Emitter::isAggregate(const TypePtr& type)
     case TypeKind::Array:
     case TypeKind::Str:
     case TypeKind::Slice:
+    case TypeKind::Vector:
         return true;
     case TypeKind::Optional:
         return !niche(type);
+    case TypeKind::Reference:
+    case TypeKind::Pointer:
+        return fatReference(type->inner);
     default:
         return false;
     }
+}
+
+uint64_t Emitter::itemCount(const TypePtr& type)
+{
+    uint64_t count = 0;
+    std::from_chars(type->builtin.data(), type->builtin.data() + type->builtin.size(), count);
+    return count;
 }
 
 bool Emitter::isSequence(const TypePtr& type)
@@ -111,6 +134,8 @@ mlir::Type Emitter::scalarType(const TypePtr& type)
     case TypeKind::Reference:
     case TypeKind::Pointer:
         return fatReference(type->inner) ? mlir::Type() : pointerType();
+    case TypeKind::Function:
+        return pointerType();
     case TypeKind::Optional:
         return niche(type) ? scalarType(type->inner) : mlir::Type();
     default:
@@ -147,6 +172,7 @@ bool Emitter::supported(const TypePtr& type)
             type->arguments.begin(), type->arguments.end(), [this](const TypePtr& item) { return supported(item); });
     case TypeKind::Array:
     case TypeKind::Slice:
+    case TypeKind::Vector:
     case TypeKind::Optional:
         return supported(type->inner);
     default:
@@ -178,6 +204,10 @@ const tp::TypeEntry* Emitter::entry(const TypePtr& type) const
 
 std::optional<Variants> Emitter::variants(const TypePtr& type) const
 {
+    if (fatNiche(type))
+    {
+        return Variants{8, {{}, {0}}, {{}, {type->inner}}, true};
+    }
     if (type && type->kind == TypeKind::Optional && !niche(type))
     {
         const Layout payload = layout(type->inner);

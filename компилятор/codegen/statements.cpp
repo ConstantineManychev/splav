@@ -104,6 +104,16 @@ void Emitter::statement(const tp::Node& node)
         const tp::Node& target = node.children[0];
         const mlir::Value destination = address(target);
         const mlir::Value right = required(node.children[1]);
+        if (target.type && target.type->kind == TypeKind::Vector)
+        {
+            if (!terminated())
+            {
+                const mlir::Value result =
+                    vectorArithmetic(node, target.type, destination, target.type, right, node.children[1].type);
+                copyBytes(destination, result, layout(target.type).size);
+            }
+            break;
+        }
         const mlir::Value left = load(requiredType(target.type, target.offset), destination);
         store(isFloat(target.type) ? floatArithmetic(node, left, right)
                                    : arithmetic(node, target.type, node.children[1].type, left, right),
@@ -182,12 +192,12 @@ void Emitter::leave(std::optional<mlir::Value> result, const std::vector<uint32_
     {
         if (result)
         {
-            copyBytes(resultAddress, *result, layout(current->result).size);
+            copyBytes(resultAddress, *result, layout(returnType).size);
         }
         dialect::ReturnOp::create(builder, location, mlir::ValueRange());
         return;
     }
-    if (isVoid(current->result))
+    if (isVoid(returnType))
     {
         dialect::ReturnOp::create(builder, location, mlir::ValueRange());
         return;

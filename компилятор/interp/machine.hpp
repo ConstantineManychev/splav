@@ -137,7 +137,7 @@ public:
     void write(bool error, std::string_view text) const;
     std::string show(const Cell& value);
     Cell constantNamed(const std::string& key, Module& owner);
-    bool equal(const Cell& left, const Cell& right) const;
+    bool equal(const Cell& left, const Cell& right);
     std::string describe(const Cell& value);
 
     Cell enumValue(const TypeDecl* decl, std::string_view variant, std::vector<Cell> payload) const;
@@ -265,11 +265,16 @@ private:
     Cell attempt(const SyntaxNodeView& operand);
     Cell compound(const SyntaxNodeView& node);
     Cell match(const SyntaxNodeView& node, Flow* flow);
-    int compare(const Cell& left, const Cell& right) const;
+    int compare(const Cell& left, const Cell& right);
+    Cell negate(const Cell& value);
+    const FunctionInfo* userComparison(
+        const Value& left, const Value& right, const std::string& trait, const std::string& method) const;
+    Cell derivedComparison(
+        const Cell& receiver, const std::string& key, const std::vector<Cell>& arguments, bool& handled);
     bool truth(const Cell& value) const;
     WideInteger integerOf(const Cell& value) const;
     size_t sizeOf(const Cell& value) const;
-    bool inRange(const Value& range, const Cell& value) const;
+    bool inRange(const Value& range, const Cell& value);
     std::pair<size_t, size_t> sliceBounds(const Value& range, size_t length) const;
 
     std::unordered_map<std::string, Builtin> builtins;

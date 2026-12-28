@@ -2881,6 +2881,11 @@ Cell Machine::callMethod(
     {
         return result;
     }
+    result = derivedComparison(receiver, key, arguments, handled);
+    if (handled)
+    {
+        return result;
+    }
     panic("у значения типа `" + valueKindName(*target) + "` нет метода `" + std::string(display) + "`");
 }
 
@@ -3361,21 +3366,21 @@ bool Machine::notANumber(const Cell& cell) const
     return value.kind == ValueKind::Float && std::isnan(value.floating);
 }
 
-bool Machine::inRange(const Value& bounds, const Cell& value) const
+bool Machine::inRange(const Value& range, const Cell& value)
 {
-    if (notANumber(value) || (bounds.items[0] && notANumber(bounds.items[0]))
-        || (bounds.items[1] && notANumber(bounds.items[1])))
+    if (notANumber(value) || (range.items[0] && notANumber(range.items[0]))
+        || (range.items[1] && notANumber(range.items[1])))
     {
         return false;
     }
-    if (bounds.items[0] && compare(value, bounds.items[0]) < 0)
+    if (range.items[0] && compare(value, range.items[0]) < 0)
     {
         return false;
     }
-    if (bounds.items[1])
+    if (range.items[1])
     {
-        const int order = compare(value, bounds.items[1]);
-        return order < 0 || (order == 0 && bounds.inclusive);
+        const int order = compare(value, range.items[1]);
+        return order < 0 || (order == 0 && range.inclusive);
     }
     return true;
 }
@@ -3478,6 +3483,25 @@ Cell Machine::cast(const SyntaxNodeView& node)
     return value;
 }
 
+Cell Machine::negate(const Cell& value)
+{
+    if (value->kind == ValueKind::Integer)
+    {
+        WideInteger negated = value->integer;
+        negated.negative = !negated.negative && negated.magnitude != 0;
+        if (!fits(negated, value->number))
+        {
+            panic("переполнение `" + std::string(numberName(value->number)) + "`: -" + integerText(value->integer));
+        }
+        return integerCell(negated, value->number);
+    }
+    if (value->kind == ValueKind::Float)
+    {
+        return floatCell(-value->floating, value->number);
+    }
+    panic("унарный минус не определён для `" + valueKindName(*value) + "`");
+}
+
 Cell Machine::prefix(const SyntaxNodeView& node)
 {
     const std::vector<SyntaxNodeView> parts = node.nodes();
@@ -3507,21 +3531,18 @@ Cell Machine::prefix(const SyntaxNodeView& node)
         }
         const Cell value = dereference(eval(parts.front()));
         currentOffset = node.offset();
-        if (value->kind == ValueKind::Integer)
+        if (value->kind == ValueKind::Vector)
         {
-            WideInteger negated = value->integer;
-            negated.negative = !negated.negative && negated.magnitude != 0;
-            if (!fits(negated, value->number))
+            Value negated;
+            negated.kind = ValueKind::Vector;
+            negated.number = value->number;
+            for (const Cell& item : value->items)
             {
-                panic("переполнение `" + std::string(numberName(value->number)) + "`: -" + integerText(value->integer));
+                negated.items.push_back(negate(dereference(item)));
             }
-            return integerCell(negated, value->number);
+            return makeCell(std::move(negated));
         }
-        if (value->kind == ValueKind::Float)
-        {
-            return floatCell(-value->floating, value->number);
-        }
-        panic("унарный минус не определён для `" + valueKindName(*value) + "`");
+        return negate(value);
     }
     case KwBitNot:
     {
@@ -3770,10 +3791,53 @@ Cell Machine::match(const SyntaxNodeView& node, Flow* flowOut)
     panic("ни одна ветвь `выбор` не подошла");
 }
 
-int Machine::compare(const Cell& leftCell, const Cell& rightCell) const
+const FunctionInfo* Machine::userComparison(
+    const Value& left, const Value& right, const std::string& trait, const std::string& method) const
+{
+    const bool nominal = left.kind == ValueKind::Struct || left.kind == ValueKind::Enum;
+    if (!nominal || left.kind != right.kind || left.decl == nullptr || left.decl != right.decl)
+    {
+        return nullptr;
+    }
+    const bool implemented = std::any_of(declarations.impls.begin(), declarations.impls.end(), [&](const ImplInfo& impl)
+    { return impl.target == left.decl && impl.trait != nullptr && impl.trait->key == nameKey(trait); });
+    return implemented ? declarations.method(left.decl, "", nameKey(method)) : nullptr;
+}
+
+Cell Machine::derivedComparison(
+    const Cell& receiver, const std::string& key, const std::vector<Cell>& arguments, bool& handled)
+{
+    const bool equality = key == nameKey("равно");
+    handled = arguments.size() == 1 && (equality || key == nameKey("сравнить"));
+    if (!handled)
+    {
+        return voidCell();
+    }
+    if (equality)
+    {
+        return boolCell(equal(receiver, arguments.front()));
+    }
+    const int order = compare(receiver, arguments.front());
+    const auto found = declarations.scopes.find(declarations.prelude);
+    const Entry* entry =
+        found != declarations.scopes.end() ? declarations.lookup(declarations.prelude, nameKey("Порядок")) : nullptr;
+    if (entry == nullptr || entry->type == nullptr)
+    {
+        panic("в прелюдии нет `Порядок`");
+    }
+    return construct(entry->type, order < 0 ? 0u : (order > 0 ? 2u : 1u), {});
+}
+
+int Machine::compare(const Cell& leftCell, const Cell& rightCell)
 {
     const Value& left = *dereference(leftCell);
     const Value& right = *dereference(rightCell);
+    if (const FunctionInfo* method = userComparison(left, right, "Сравнение", "сравнить"))
+    {
+        const Cell order =
+            invoke(*method, referenceCell(dereference(leftCell)), {referenceCell(dereference(rightCell))});
+        return static_cast<int>(dereference(order)->variant) - 1;
+    }
     if (left.kind == ValueKind::Integer && right.kind == ValueKind::Integer)
     {
         return compareIntegers(left.integer, right.integer);
@@ -3843,10 +3907,14 @@ int Machine::compare(const Cell& leftCell, const Cell& rightCell) const
     panic("`" + valueKindName(left) + "` и `" + valueKindName(right) + "` нельзя упорядочить");
 }
 
-bool Machine::equal(const Cell& leftCell, const Cell& rightCell) const
+bool Machine::equal(const Cell& leftCell, const Cell& rightCell)
 {
     const Value& left = *dereference(leftCell);
     const Value& right = *dereference(rightCell);
+    if (const FunctionInfo* method = userComparison(left, right, "Равенство", "равно"))
+    {
+        return truth(invoke(*method, referenceCell(dereference(leftCell)), {referenceCell(dereference(rightCell))}));
+    }
     const auto sameItems = [&](const std::vector<Cell>& a, const std::vector<Cell>& b)
     {
         if (a.size() != b.size())

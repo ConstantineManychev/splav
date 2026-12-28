@@ -17,6 +17,8 @@ extern "C"
     void* splav_rt_region_allocate(
         void* region, std::uint64_t count, std::uint64_t stride, std::uint64_t alignment, const char* place);
     void splav_rt_region_release(void* region);
+    void* splav_rt_unique_new(std::uint64_t size, std::uint64_t alignment, const char* place);
+    void splav_rt_unique_free(void* data);
     void splav_rt_print_end(std::uint32_t stream);
     [[noreturn]] void splav_rt_panic_overflow(std::uint64_t left, std::uint64_t right, std::uint32_t isSigned,
         const char* operation, const char* type, const char* place);

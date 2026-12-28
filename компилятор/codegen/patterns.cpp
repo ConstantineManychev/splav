@@ -132,9 +132,7 @@ mlir::Value Emitter::test(const tp::Node& pattern, mlir::Value address, const Ty
             report(pattern.offset, "образец варианта пока не поддерживается бэкендом");
             return truth(false);
         }
-        const mlir::Type tag = builder.getIntegerType(static_cast<unsigned>(shape->tagBytes * 8));
-        mlir::Value matched = arith::CmpIOp::create(
-            builder, location, arith::CmpIPredicate::eq, load(tag, address), integer(tag, pattern.index));
+        mlir::Value matched = selects(address, *shape, pattern.index);
         for (size_t position = 0; position < pattern.children.size(); ++position)
         {
             const tp::Node& child = pattern.children[position];
@@ -233,9 +231,16 @@ void Emitter::bind(const tp::Node& pattern, mlir::Value address, const TypePtr& 
         {
             return;
         }
+        if (isClosureReference(local) && type && type->kind == TypeKind::Function)
+        {
+            const mlir::Value bound =
+                closureValue(functionAddress(adapter(type, pattern.offset)), load(pointerType(), address));
+            storeValue(slot(pattern.index, pattern.offset), bound, local);
+            return;
+        }
         const bool referring = local && local->kind == TypeKind::Reference;
         const bool referenced = type && type->kind == TypeKind::Reference;
-        if (referring && !referenced)
+        if (referring && type && sameType(local->inner, type))
         {
             store(address, slot(pattern.index, pattern.offset));
             return;

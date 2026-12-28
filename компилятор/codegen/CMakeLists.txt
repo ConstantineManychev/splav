@@ -33,12 +33,14 @@ llvm_map_components_to_libnames(SPLAV_LLVM_LIBRARIES
 
 add_library(splav_codegen STATIC
     aggregates.cpp
-    backend.cpp
+        backend.cpp
+    closures.cpp
     emitter.cpp
     expressions.cpp
     linker.cpp
     lowering.cpp
-    memory.cpp
+        memory.cpp
+    objects.cpp
     patterns.cpp
     statements.cpp
     types.cpp

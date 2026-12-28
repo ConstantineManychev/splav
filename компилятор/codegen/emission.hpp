@@ -25,6 +25,33 @@ struct Variants
     uint64_t tagBytes = 1;
     std::vector<std::vector<uint64_t>> offsets;
     std::vector<std::vector<TypePtr>> payload;
+    bool niche = false;
+};
+
+struct Capture
+{
+    uint32_t local = 0;
+    bool copied = false;
+    uint64_t offset = 0;
+};
+
+struct Environment
+{
+    std::vector<Capture> captures;
+    Layout layout;
+    bool direct = false;
+    bool region = false;
+    uint64_t regionOffset = 0;
+};
+
+struct ClosureJob
+{
+    const tp::Function* owner = nullptr;
+    const tp::Node* node = nullptr;
+    mlir::func::FuncOp operation;
+    TypePtr signature;
+    Environment plan;
+    bool thin = false;
 };
 
 struct Sequence
@@ -52,6 +79,36 @@ private:
     mlir::func::FuncOp require(const tp::Function& item);
     void emitEntryPoint(const tp::Function& item, mlir::func::FuncOp entry);
     void emitFunction(const tp::Function& item, mlir::func::FuncOp operation);
+    mlir::Block* startFrame(mlir::func::FuncOp operation);
+    void finishFrame(mlir::func::FuncOp operation);
+    void emitClosure(const ClosureJob& job);
+    bool needsRegion(const tp::Node& node) const;
+    Environment environment(const tp::Node& node) const;
+    mlir::FunctionType signatureType(const TypePtr& signature, bool bound, uint32_t offset);
+    mlir::LLVM::LLVMFunctionType pointerSignature(mlir::FunctionType type);
+    mlir::Value functionAddress(mlir::func::FuncOp target);
+    mlir::Value closureValue(mlir::Value code, mlir::Value environmentAddress);
+    mlir::func::FuncOp closureFunction(const tp::Node& node, const TypePtr& signature, bool thin);
+    mlir::func::FuncOp adapter(const TypePtr& signature, uint32_t offset);
+    mlir::Value closure(const tp::Node& node);
+    mlir::Value thinClosure(const tp::Node& node, const TypePtr& signature);
+    mlir::Value boundThin(const tp::Node& source, const TypePtr& signature);
+    mlir::Value functionReference(const tp::Node& node);
+    std::optional<mlir::Value> callValue(const tp::Node& node);
+    mlir::Value regionBytes(mlir::Value region, Layout shape, const tp::Node& node);
+    mlir::Value frameRegionHandle();
+    void releaseFrameRegion(mlir::func::FuncOp operation);
+    mlir::Value selects(mlir::Value address, const Variants& shape, uint32_t index);
+    static bool isUnique(const TypePtr& type);
+    static bool isDynamic(const TypePtr& type);
+    static TypePtr erasedType(TypePtr type);
+    mlir::Value heapValue(mlir::Value value, const TypePtr& type, const tp::Node& node);
+    mlir::Value box(const tp::Node& node);
+    void unbox(const tp::Node& node);
+    mlir::Value erase(const tp::Node& node);
+    mlir::Value tableAddress(const TypePtr& dynamic, const TypePtr& concrete, uint32_t offset);
+    void fillTables(mlir::Operation* after);
+    std::optional<mlir::Value> callDynamic(const tp::Node& node);
     mlir::LLVM::LLVMFuncOp runtime(llvm::StringRef name, llvm::ArrayRef<mlir::Type> parameters, mlir::Type result);
     void callRuntime(llvm::StringRef name, llvm::ArrayRef<mlir::Value> arguments);
     mlir::Value callRuntime(llvm::StringRef name, llvm::ArrayRef<mlir::Value> arguments, mlir::Type result);
@@ -61,6 +118,8 @@ private:
 
     static bool isVoid(const TypePtr& type);
     static bool niche(const TypePtr& type);
+    static bool fatNiche(const TypePtr& type);
+    static bool isClosureReference(const TypePtr& type);
     static bool isAggregate(const TypePtr& type);
     static bool isSequence(const TypePtr& type);
     static bool isInteger(const TypePtr& type);
@@ -83,6 +142,7 @@ private:
     mlir::Value allocateBytes(Layout shape);
     mlir::Value allocate(const TypePtr& type, uint32_t offset);
     mlir::Value allocateScalar(mlir::Type type);
+    static unsigned laneAlignment(mlir::Type type);
     mlir::Value load(mlir::Type type, mlir::Value address);
     void store(mlir::Value value, mlir::Value address);
     mlir::Value at(mlir::Value base, uint64_t bytes);
@@ -116,6 +176,21 @@ private:
     mlir::Value negation(const tp::Node& node);
     mlir::Value comparison(const tp::Node& node);
     static bool unitVariant(const tp::Node& node);
+    static uint64_t itemCount(const TypePtr& type);
+    const tp::ComparisonMethods* userComparison(const TypePtr& type) const;
+    mlir::Value callComparison(const std::string& name, mlir::Value left, mlir::Value right, uint32_t offset);
+    mlir::Value methodComparison(const tp::Node& node);
+    mlir::Value orderValues(mlir::Value left, mlir::Value right, const TypePtr& type, uint32_t offset);
+    mlir::Value orderElements(
+        mlir::Value left, mlir::Value right, mlir::Value count, const TypePtr& element, uint32_t offset);
+    mlir::Value orderScalars(const TypePtr& type, mlir::Value left, mlir::Value right);
+    mlir::Value orderLengths(mlir::Value left, mlir::Value right);
+    void refine(mlir::Value order, const std::function<mlir::Value()>& next);
+    std::optional<mlir::Value> derived(const tp::Node& node);
+    mlir::Value vector(const tp::Node& node);
+    mlir::Value vectorArithmetic(const tp::Node& node, const TypePtr& shape, mlir::Value left, const TypePtr& leftType,
+        mlir::Value right, const TypePtr& rightType);
+    mlir::Value vectorNegation(const tp::Node& node);
     mlir::Value holdsVariant(mlir::Value value, const TypePtr& type, uint32_t index, uint32_t offset);
     mlir::Value compareScalars(tp::Operator operation, const TypePtr& type, mlir::Value left, mlir::Value right);
     mlir::Value equalValues(mlir::Value left, mlir::Value right, const TypePtr& type, uint32_t offset);
@@ -127,7 +202,7 @@ private:
     std::optional<mlir::Value> attempt(const tp::Node& node);
     bool printing(const tp::Node& node) const;
     void print(const tp::Node& call, uint32_t stream);
-    void printValue(const tp::Node& source, mlir::Value value);
+    void printValue(const TypePtr& type, mlir::Value value, uint32_t offset);
     mlir::Value widened(mlir::Value value, bool signExtend, unsigned width);
 
     mlir::Value structure(const tp::Node& node);
@@ -190,6 +265,13 @@ private:
     std::map<uint32_t, mlir::Value> regionCleanups;
     mlir::Value resultAddress;
     std::vector<Failure> failures;
+    std::vector<ClosureJob> closures;
+    std::map<std::string, mlir::func::FuncOp> adapters;
+    std::set<const tp::Node*> transient;
+    std::map<size_t, mlir::LLVM::GlobalOp> tables;
+    mlir::Operation* startCall = nullptr;
+    mlir::Value frameRegion;
+    TypePtr returnType;
     const tp::Function* current = nullptr;
 };
 

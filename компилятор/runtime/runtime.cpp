@@ -128,6 +128,26 @@ extern "C"
         return reinterpret_cast<void*>((address + alignment - 1) / alignment * alignment);
     }
 
+    void* splav_rt_unique_new(std::uint64_t size, std::uint64_t alignment, const char* place)
+    {
+        const std::uint64_t header = sizeof(void*);
+        const bool overflowing = size > SIZE_MAX - alignment - header;
+        void* block = overflowing ? nullptr : std::calloc(static_cast<std::size_t>(size + alignment + header), 1);
+        if (block == nullptr)
+        {
+            panic("память кучи исчерпана", place);
+        }
+        const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(block) + header;
+        void** data = reinterpret_cast<void**>((start + alignment - 1) / alignment * alignment);
+        data[-1] = block;
+        return data;
+    }
+
+    void splav_rt_unique_free(void* data)
+    {
+        std::free(static_cast<void**>(data)[-1]);
+    }
+
     void splav_rt_region_release(void* region)
     {
         Region* const released = static_cast<Region*>(region);

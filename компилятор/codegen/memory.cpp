@@ -43,6 +43,12 @@ mlir::Value Emitter::null()
     return llvmir::ZeroOp::create(builder, location, pointerType());
 }
 
+unsigned Emitter::laneAlignment(mlir::Type type)
+{
+    const auto lanes = llvm::dyn_cast<mlir::VectorType>(type);
+    return lanes ? std::max(lanes.getElementTypeBitWidth() / 8, 1u) : 0;
+}
+
 mlir::Value Emitter::allocateBytes(Layout shape)
 {
     mlir::OpBuilder::InsertionGuard guard(builder);
@@ -78,12 +84,12 @@ mlir::Value Emitter::allocate(const TypePtr& type, uint32_t offset)
 
 mlir::Value Emitter::load(mlir::Type type, mlir::Value address)
 {
-    return llvmir::LoadOp::create(builder, location, type, address);
+    return llvmir::LoadOp::create(builder, location, type, address, laneAlignment(type));
 }
 
 void Emitter::store(mlir::Value value, mlir::Value address)
 {
-    llvmir::StoreOp::create(builder, location, value, address);
+    llvmir::StoreOp::create(builder, location, value, address, laneAlignment(value.getType()));
 }
 
 mlir::Value Emitter::at(mlir::Value base, uint64_t bytes)

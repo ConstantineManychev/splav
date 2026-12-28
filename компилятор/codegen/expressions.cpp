@@ -19,6 +19,8 @@ constexpr std::string_view PRINT_ERROR = "ядро.консоль::ошибка"
 constexpr std::string_view ALLOCATE = "ядро.прелюдия::Регион.выделить[";
 constexpr std::string_view ALLOCATE_SLICE = "ядро.прелюдия::Регион.выделитьСрез[";
 constexpr std::string_view STRING_BYTES = "ядро.прелюдия::стр.байты";
+constexpr std::string_view BOX_NEW = "ядро.прелюдия::Уник.новый[";
+constexpr std::string_view BOX_FREE = "ядро.прелюдия::Уник.освободить[";
 constexpr uint32_t STANDARD_OUTPUT = 1;
 constexpr uint32_t STANDARD_ERROR = 2;
 
@@ -124,9 +126,17 @@ mlir::Value Emitter::address(const tp::Node& node)
     case tp::Op::Local:
         return slot(node.index, node.offset);
     case tp::Op::Deref:
+        if (node.conversion == tp::Conversion::Unique)
+        {
+            return load(pointerType(), address(node.children.front()));
+        }
         if (node.conversion != tp::Conversion::None)
         {
-            report(node.offset, "`Уник` и сырые указатели пока не поддерживаются бэкендом");
+            report(node.offset, "сырые указатели пока не поддерживаются бэкендом");
+        }
+        if (isClosureReference(node.children.front().type))
+        {
+            report(node.offset, "`*` от замыкания в `функ` пока не поддерживается бэкендом");
         }
         return required(node.children.front());
     case tp::Op::Field:
@@ -154,6 +164,11 @@ std::optional<mlir::Value> Emitter::expression(const tp::Node& node)
     if (terminated())
     {
         return std::nullopt;
+    }
+    if (node.op == tp::Op::Deref && node.type && node.type->kind == TypeKind::Function
+        && node.children.front().op == tp::Op::Closure)
+    {
+        return thinClosure(node.children.front(), node.type);
     }
     switch (node.op)
     {
@@ -191,6 +206,10 @@ std::optional<mlir::Value> Emitter::expression(const tp::Node& node)
         {
             return std::nullopt;
         }
+        if (node.type && node.type->kind == TypeKind::Vector)
+        {
+            return vectorArithmetic(node, node.type, left, node.children[0].type, right, node.children[1].type);
+        }
         if (isFloat(node.type))
         {
             return floatArithmetic(node, left, right);
@@ -220,7 +239,20 @@ std::optional<mlir::Value> Emitter::expression(const tp::Node& node)
     case tp::Op::Convert:
         return conversion(node);
     case tp::Op::Borrow:
+        if (isClosureReference(node.type) && node.children.front().type
+            && node.children.front().type->kind == TypeKind::Function)
+        {
+            return boundThin(node.children.front(), node.type->inner);
+        }
         return address(node.children.front());
+    case tp::Op::Closure:
+        return closure(node);
+    case tp::Op::CallValue:
+        return callValue(node);
+    case tp::Op::CallDynamic:
+        return callDynamic(node);
+    case tp::Op::FunctionRef:
+        return functionReference(node);
     case tp::Op::Unsafe:
         return expression(node.children.front());
     case tp::Op::Struct:
@@ -233,6 +265,10 @@ std::optional<mlir::Value> Emitter::expression(const tp::Node& node)
         return tuple(node);
     case tp::Op::Array:
         return array(node);
+    case tp::Op::Vector:
+        return vector(node);
+    case tp::Op::CallDerived:
+        return derived(node);
     case tp::Op::Variant:
         return variant(node);
     case tp::Op::Slice:
@@ -351,25 +387,42 @@ void Emitter::print(const tp::Node& node, uint32_t stream)
     }
     for (const auto& [source, value] : parts)
     {
-        printValue(*source, value);
+        printValue(source->type, value, source->offset);
     }
     callRuntime("splav_rt_print_end", {integer(builder.getI32Type(), stream)});
 }
 
-void Emitter::printValue(const tp::Node& source, mlir::Value value)
+void Emitter::printValue(const TypePtr& declared, mlir::Value value, uint32_t offset)
 {
-    TypePtr type = source.type;
+    TypePtr type = declared;
     while (type && type->kind == TypeKind::Reference)
     {
         type = type->inner;
         if (!isAggregate(type))
         {
-            value = load(requiredType(type, source.offset), value);
+            value = load(requiredType(type, offset), value);
         }
     }
+    const auto literalText = [&](const std::string& part)
+    { callRuntime("splav_rt_print_text", {text(part), word(part.size())}); };
     if (type && type->kind == TypeKind::Str)
     {
         callRuntime("splav_rt_print_text", {dataOf(value), lengthOf(value)});
+        return;
+    }
+    if (type && type->kind == TypeKind::Vector)
+    {
+        literalText("Вектор(");
+        for (uint64_t index = 0; index < itemCount(type); ++index)
+        {
+            if (index != 0)
+            {
+                literalText(", ");
+            }
+            const mlir::Value item = at(value, index * stride(type->inner));
+            printValue(type->inner, load(requiredType(type->inner, offset), item), offset);
+        }
+        literalText(")");
         return;
     }
     if (type && type->kind == TypeKind::Bool)
@@ -398,7 +451,7 @@ void Emitter::printValue(const tp::Node& source, mlir::Value value)
         callRuntime("splav_rt_print_float", {value, integer(builder.getI32Type(), single ? 1 : 0)});
         return;
     }
-    report(source.offset, "печать `" + tp::typeName(source.type) + "` пока не поддерживается бэкендом");
+    report(offset, "печать `" + tp::typeName(declared) + "` пока не поддерживается бэкендом");
 }
 
 mlir::Value Emitter::widened(mlir::Value value, bool signExtend, unsigned width)
@@ -450,6 +503,15 @@ std::optional<mlir::Value> Emitter::intrinsic(const tp::Node& node, const tp::Fu
             builder.getI64IntegerAttr(static_cast<int64_t>(shape.align)), placeAttribute(node));
         return fatPointer(data, count);
     }
+    if (name.starts_with(BOX_NEW) && node.children.size() == 1 && node.type && !node.type->arguments.empty())
+    {
+        return box(node);
+    }
+    if (name.starts_with(BOX_FREE) && node.children.size() == 1)
+    {
+        unbox(node);
+        return std::nullopt;
+    }
     if (name == STRING_BYTES && node.children.size() == 1)
     {
         return required(node.children.front());
@@ -478,9 +540,24 @@ std::optional<mlir::Value> Emitter::call(const tp::Node& node)
     {
         return intrinsic(node, callee);
     }
+    const bool contained = (isVoid(callee.result) || !isAggregate(callee.result))
+        && std::none_of(callee.parameters.begin(), callee.parameters.end(), [&](uint32_t id)
+    {
+        const TypePtr& type = callee.locals[id].type;
+        return type && type->kind == TypeKind::Reference && type->mutableAccess && !isClosureReference(type);
+    });
     llvm::SmallVector<mlir::Value> values;
     for (const tp::Node& argument : node.children)
     {
+        const tp::Node* source = &argument;
+        while (source->op == tp::Op::Convert)
+        {
+            source = &source->children.front();
+        }
+        if (contained && source->op == tp::Op::Closure)
+        {
+            transient.insert(source);
+        }
         values.push_back(required(argument));
     }
     if (terminated())
@@ -643,9 +720,84 @@ mlir::Value Emitter::checkedArithmetic(const tp::Node& node)
     return result;
 }
 
+mlir::Value Emitter::vectorArithmetic(const tp::Node& node, const TypePtr& shape, mlir::Value left,
+    const TypePtr& leftType, mlir::Value right, const TypePtr& rightType)
+{
+    const TypePtr& element = shape->inner;
+    const uint64_t count = itemCount(shape);
+    const mlir::Type lane = requiredType(element, node.offset);
+    const bool packed = isFloat(element) || node.operation == tp::Operator::WrappingAdd
+        || node.operation == tp::Operator::WrappingSubtract || node.operation == tp::Operator::WrappingMultiply
+        || node.operation == tp::Operator::BitAnd || node.operation == tp::Operator::BitOr
+        || node.operation == tp::Operator::BitXor;
+    const auto isVector = [](const TypePtr& type) { return type && type->kind == TypeKind::Vector; };
+    const mlir::Value result = allocate(shape, node.offset);
+    if (packed)
+    {
+        const auto lanes = mlir::VectorType::get({static_cast<int64_t>(count)}, lane);
+        const auto whole = [&](mlir::Value operand, const TypePtr& type) -> mlir::Value
+        {
+            if (isVector(type))
+            {
+                return load(lanes, operand);
+            }
+            mlir::Value filled = llvmir::UndefOp::create(builder, location, lanes);
+            for (uint64_t index = 0; index < count; ++index)
+            {
+                filled = llvmir::InsertElementOp::create(
+                    builder, location, filled, operand, integer(builder.getI32Type(), index));
+            }
+            return filled;
+        };
+        const mlir::Value first = whole(left, leftType);
+        const mlir::Value second = whole(right, rightType);
+        store(
+            isFloat(element) ? floatArithmetic(node, first, second) : arithmetic(node, element, element, first, second),
+            result);
+        return result;
+    }
+    for (uint64_t index = 0; index < count; ++index)
+    {
+        const uint64_t offset = index * stride(element);
+        const mlir::Value first = isVector(leftType) ? load(lane, at(left, offset)) : left;
+        const mlir::Value second = isVector(rightType) ? load(lane, at(right, offset)) : right;
+        store(arithmetic(node, element, element, first, second), at(result, offset));
+    }
+    return result;
+}
+
+mlir::Value Emitter::vectorNegation(const tp::Node& node)
+{
+    const TypePtr& element = node.type->inner;
+    const uint64_t count = itemCount(node.type);
+    const mlir::Type lane = requiredType(element, node.offset);
+    const mlir::Value operand = required(node.children.front());
+    const mlir::Value result = allocate(node.type, node.offset);
+    if (isFloat(element))
+    {
+        const auto lanes = mlir::VectorType::get({static_cast<int64_t>(count)}, lane);
+        store(arith::NegFOp::create(builder, location, load(lanes, operand)).getResult(), result);
+        return result;
+    }
+    for (uint64_t index = 0; index < count; ++index)
+    {
+        const uint64_t offset = index * stride(element);
+        const mlir::Value value = load(lane, at(operand, offset));
+        const mlir::Value negated = dialect::NegateOp::create(builder, location, lane, value,
+            builder.getBoolAttr(isSigned(element)), builder.getStringAttr(element->builtin), placeAttribute(node))
+                                        .getResult();
+        store(negated, at(result, offset));
+    }
+    return result;
+}
+
 mlir::Value Emitter::negation(const tp::Node& node)
 {
     const tp::Node& operand = node.children.front();
+    if (node.type && node.type->kind == TypeKind::Vector)
+    {
+        return vectorNegation(node);
+    }
     if (isFloat(node.type) && scalarType(node.type))
     {
         return arith::NegFOp::create(builder, location, required(operand));
@@ -702,6 +854,10 @@ mlir::Value Emitter::equalValues(mlir::Value left, mlir::Value right, const Type
             return load(builder.getI1Type(), result);
         });
     }
+    if (const tp::ComparisonMethods* methods = userComparison(type); methods && !methods->equality.empty())
+    {
+        return callComparison(methods->equality, left, right, offset);
+    }
     if (!isAggregate(type))
     {
         const mlir::Type scalar = scalarType(type);
@@ -748,11 +904,9 @@ mlir::Value Emitter::equalValues(mlir::Value left, mlir::Value right, const Type
         return conjunction(
             same, [&] { return equalElements(dataOf(left), dataOf(right), count, type->inner, offset); });
     }
-    if (type->kind == TypeKind::Array)
+    if (type->kind == TypeKind::Array || type->kind == TypeKind::Vector)
     {
-        const uint64_t step = stride(type->inner);
-        const uint64_t count = step == 0 ? 0 : layout(type).size / step;
-        return equalElements(left, right, word(count), type->inner, offset);
+        return equalElements(left, right, word(itemCount(type)), type->inner, offset);
     }
     if (type->kind == TypeKind::Named && !comparing.insert(tp::typeName(type)).second)
     {
@@ -848,12 +1002,312 @@ mlir::Value Emitter::holdsVariant(mlir::Value value, const TypePtr& type, uint32
         report(offset, "сравнение `" + tp::typeName(type) + "` пока не поддерживается бэкендом");
         return truth(false);
     }
+    return selects(value, *shape, index);
+}
+
+const tp::ComparisonMethods* Emitter::userComparison(const TypePtr& type) const
+{
+    if (!type || type->kind != TypeKind::Named)
+    {
+        return nullptr;
+    }
+    const std::string name = tp::typeName(type);
+    const auto found = std::lower_bound(program.comparisons.begin(), program.comparisons.end(), name,
+        [](const tp::ComparisonMethods& item, const std::string& wanted) { return item.type < wanted; });
+    return found != program.comparisons.end() && found->type == name ? &*found : nullptr;
+}
+
+mlir::Value Emitter::callComparison(const std::string& name, mlir::Value left, mlir::Value right, uint32_t offset)
+{
+    const auto found = functions.find(name);
+    if (found == functions.end() || found->second->parameters.size() != 2)
+    {
+        report(offset, "метод сравнения `" + name + "` пока не поддерживается бэкендом");
+        return truth(false);
+    }
+    const tp::Function& method = *found->second;
+    func::FuncOp target = require(method);
+    llvm::SmallVector<mlir::Value> arguments;
+    mlir::Value result;
+    if (isAggregate(method.result))
+    {
+        result = allocate(method.result, offset);
+        arguments.push_back(result);
+    }
+    const mlir::Value operands[] = {left, right};
+    for (size_t index = 0; index < 2; ++index)
+    {
+        const TypePtr& parameter = method.locals[method.parameters[index]].type;
+        arguments.push_back(isAggregate(parameter) ? temporary(operands[index], parameter, offset) : operands[index]);
+    }
+    auto call = func::CallOp::create(builder, location, target, arguments);
+    return result ? result : call.getResult(0);
+}
+
+mlir::Value Emitter::methodComparison(const tp::Node& node)
+{
+    const mlir::Value outcome = required(node.children.front());
+    if (node.operation == tp::Operator::Equal)
+    {
+        return outcome;
+    }
+    if (node.operation == tp::Operator::NotEqual)
+    {
+        return arith::XOrIOp::create(builder, location, outcome, truth(true));
+    }
+    const mlir::Value tag = load(builder.getI8Type(), outcome);
+    const bool less = node.operation == tp::Operator::Less || node.operation == tp::Operator::GreaterEqual;
+    const bool negated = node.operation == tp::Operator::GreaterEqual || node.operation == tp::Operator::LessEqual;
+    const mlir::Value expected = integer(builder.getI8Type(), less ? 0 : 2);
+    return arith::CmpIOp::create(
+        builder, location, negated ? arith::CmpIPredicate::ne : arith::CmpIPredicate::eq, tag, expected);
+}
+
+mlir::Value Emitter::orderScalars(const TypePtr& type, mlir::Value left, mlir::Value right)
+{
+    const mlir::Value less = compareScalars(tp::Operator::Less, type, left, right);
+    const mlir::Value greater = compareScalars(tp::Operator::Greater, type, left, right);
+    const mlir::Value zero = integer(builder.getI32Type(), 0);
+    const mlir::Value upper =
+        arith::SelectOp::create(builder, location, greater, integer(builder.getI32Type(), 1), zero);
+    return arith::SelectOp::create(builder, location, less, integer(builder.getI32Type(), ~uint64_t{0}), upper);
+}
+
+mlir::Value Emitter::orderLengths(mlir::Value left, mlir::Value right)
+{
+    return orderScalars(builtinType("разм"), left, right);
+}
+
+void Emitter::refine(mlir::Value order, const std::function<mlir::Value()>& next)
+{
+    const mlir::Value undecided = arith::CmpIOp::create(builder, location, arith::CmpIPredicate::eq,
+        load(builder.getI32Type(), order), integer(builder.getI32Type(), 0));
+    when(undecided, [&]
+    {
+        const mlir::Value value = next();
+        store(value, order);
+    });
+}
+
+mlir::Value Emitter::orderElements(
+    mlir::Value left, mlir::Value right, mlir::Value count, const TypePtr& element, uint32_t offset)
+{
+    const mlir::Value order = allocateScalar(builder.getI32Type());
+    store(integer(builder.getI32Type(), 0), order);
+    countedLoop({}, word(0), count, builtinType("разм"), false, [&](mlir::Value index)
+    {
+        const mlir::Value bytes = arith::MulIOp::create(builder, location, index, word(stride(element)));
+        refine(order, [&]
+        {
+            mlir::Value first = at(left, bytes);
+            mlir::Value second = at(right, bytes);
+            if (!isAggregate(element))
+            {
+                first = load(requiredType(element, offset), first);
+                second = load(requiredType(element, offset), second);
+            }
+            return orderValues(first, second, element, offset);
+        });
+    });
+    return load(builder.getI32Type(), order);
+}
+
+mlir::Value Emitter::orderValues(mlir::Value left, mlir::Value right, const TypePtr& type, uint32_t offset)
+{
+    const mlir::Value unordered = integer(builder.getI32Type(), 0);
+    if (!type || isVoid(type))
+    {
+        return unordered;
+    }
+    if (type->kind == TypeKind::Reference)
+    {
+        const TypePtr& referent = type->inner;
+        if (!isAggregate(referent))
+        {
+            left = load(requiredType(referent, offset), left);
+            right = load(requiredType(referent, offset), right);
+        }
+        return orderValues(left, right, referent, offset);
+    }
+    const mlir::Value order = allocateScalar(builder.getI32Type());
+    store(unordered, order);
+    if (niche(type))
+    {
+        const mlir::Value empty = llvmir::ICmpOp::create(builder, location, llvmir::ICmpPredicate::eq, left, null());
+        const mlir::Value missing = llvmir::ICmpOp::create(builder, location, llvmir::ICmpPredicate::eq, right, null());
+        const mlir::Value filled = arith::XOrIOp::create(builder, location, empty, truth(true));
+        const mlir::Value present = arith::XOrIOp::create(builder, location, missing, truth(true));
+        store(orderScalars(builtinType("бул"), filled, present), order);
+        when(arith::AndIOp::create(builder, location, filled, present),
+            [&] { store(orderValues(left, right, type->inner, offset), order); });
+        return load(builder.getI32Type(), order);
+    }
+    if (const tp::ComparisonMethods* methods = userComparison(type); methods && !methods->ordering.empty())
+    {
+        const mlir::Value outcome = callComparison(methods->ordering, left, right, offset);
+        const mlir::Value tag = widened(load(builder.getI8Type(), outcome), false, 32);
+        return arith::SubIOp::create(builder, location, tag, integer(builder.getI32Type(), 1));
+    }
+    if (!isAggregate(type))
+    {
+        const mlir::Type scalar = scalarType(type);
+        if (!scalar || llvm::isa<llvmir::LLVMPointerType>(scalar))
+        {
+            report(offset, "порядок `" + tp::typeName(type) + "` пока не поддерживается бэкендом");
+            return unordered;
+        }
+        return orderScalars(type, left, right);
+    }
+    const auto part = [&](uint64_t bytes, const TypePtr& item) -> mlir::Value
+    {
+        mlir::Value first = at(left, bytes);
+        mlir::Value second = at(right, bytes);
+        if (!isAggregate(item))
+        {
+            first = load(requiredType(item, offset), first);
+            second = load(requiredType(item, offset), second);
+        }
+        return orderValues(first, second, item, offset);
+    };
+    if (type->kind == TypeKind::Str)
+    {
+        return callRuntime("splav_rt_compare_text", {dataOf(left), lengthOf(left), dataOf(right), lengthOf(right)},
+            builder.getI32Type());
+    }
+    if (type->kind == TypeKind::Tuple)
+    {
+        const std::vector<uint64_t> offsets = tupleOffsets(type);
+        for (size_t index = 0; index < type->arguments.size(); ++index)
+        {
+            refine(order, [&] { return part(offsets[index], type->arguments[index]); });
+        }
+        return load(builder.getI32Type(), order);
+    }
+    if (type->kind == TypeKind::Array || type->kind == TypeKind::Vector)
+    {
+        return orderElements(left, right, word(itemCount(type)), type->inner, offset);
+    }
+    if (type->kind == TypeKind::Slice)
+    {
+        const mlir::Value first = lengthOf(left);
+        const mlir::Value second = lengthOf(right);
+        const mlir::Value shorter = arith::MinUIOp::create(builder, location, first, second);
+        store(orderElements(dataOf(left), dataOf(right), shorter, type->inner, offset), order);
+        refine(order, [&] { return orderLengths(first, second); });
+        return load(builder.getI32Type(), order);
+    }
+    if (type->kind == TypeKind::Named && !comparing.insert(tp::typeName(type)).second)
+    {
+        report(offset, "сравнение рекурсивного типа `" + tp::typeName(type) + "` пока не поддерживается бэкендом");
+        return unordered;
+    }
+    const ExpandedType expanded(comparing, type);
+    const tp::TypeEntry* info = entry(type);
+    if (info != nullptr && !info->enumeration && !info->columns)
+    {
+        for (const tp::Field& field : info->fields)
+        {
+            if (!isVoid(field.type))
+            {
+                refine(order, [&] { return part(field.offset, field.type); });
+            }
+        }
+        return load(builder.getI32Type(), order);
+    }
+    const std::optional<Variants> shape = variants(type);
+    if (!shape)
+    {
+        report(offset, "порядок `" + tp::typeName(type) + "` пока не поддерживается бэкендом");
+        return unordered;
+    }
     const mlir::Type tag = builder.getIntegerType(static_cast<unsigned>(shape->tagBytes * 8));
-    return arith::CmpIOp::create(builder, location, arith::CmpIPredicate::eq, load(tag, value), integer(tag, index));
+    const mlir::Value first = load(tag, left);
+    const mlir::Value second = load(tag, right);
+    store(orderScalars(builtinType("разм"), first, second), order);
+    const mlir::Value same = arith::CmpIOp::create(builder, location, arith::CmpIPredicate::eq, first, second);
+    when(same, [&]
+    {
+        for (size_t index = 0; index < shape->payload.size(); ++index)
+        {
+            const mlir::Value chosen =
+                arith::CmpIOp::create(builder, location, arith::CmpIPredicate::eq, first, integer(tag, index));
+            when(chosen, [&]
+            {
+                for (size_t item = 0; item < shape->payload[index].size(); ++item)
+                {
+                    const TypePtr& stored = shape->payload[index][item];
+                    if (!isVoid(stored))
+                    {
+                        refine(order, [&] { return part(shape->offsets[index][item], stored); });
+                    }
+                }
+            });
+        }
+    });
+    return load(builder.getI32Type(), order);
+}
+
+std::optional<mlir::Value> Emitter::derived(const tp::Node& node)
+{
+    const bool equality = node.text == "равно";
+    if ((!equality && node.text != "сравнить") || node.children.size() != 2 || !node.children.front().type)
+    {
+        return unsupported(node, "выводимый метод `" + node.text + "` пока не поддерживается бэкендом");
+    }
+    TypePtr type = node.children.front().type;
+    while (type->kind == TypeKind::Reference)
+    {
+        type = type->inner;
+    }
+    const auto operand = [&](const tp::Node& child)
+    {
+        mlir::Value value = required(child);
+        for (TypePtr held = child.type; held && held->kind == TypeKind::Reference; held = held->inner)
+        {
+            if (!isAggregate(held->inner))
+            {
+                value = load(requiredType(held->inner, child.offset), value);
+            }
+        }
+        return value;
+    };
+    const mlir::Value left = operand(node.children[0]);
+    const mlir::Value right = operand(node.children[1]);
+    comparing.clear();
+    if (equality)
+    {
+        return equalValues(left, right, type, node.offset);
+    }
+    const mlir::Value order = orderValues(left, right, type, node.offset);
+    const mlir::Value zero = integer(builder.getI32Type(), 0);
+    const mlir::Value less = arith::CmpIOp::create(builder, location, arith::CmpIPredicate::slt, order, zero);
+    const mlir::Value greater = arith::CmpIOp::create(builder, location, arith::CmpIPredicate::sgt, order, zero);
+    const mlir::Value above = arith::SelectOp::create(
+        builder, location, greater, integer(builder.getI8Type(), 2), integer(builder.getI8Type(), 1));
+    const mlir::Value tag = arith::SelectOp::create(builder, location, less, integer(builder.getI8Type(), 0), above);
+    const mlir::Value result = allocate(node.type, node.offset);
+    zeroBytes(result, layout(node.type).size);
+    store(tag, result);
+    return result;
+}
+
+mlir::Value Emitter::selects(mlir::Value address, const Variants& shape, uint32_t index)
+{
+    if (shape.niche)
+    {
+        const auto predicate = index == 0 ? llvmir::ICmpPredicate::eq : llvmir::ICmpPredicate::ne;
+        return llvmir::ICmpOp::create(builder, location, predicate, load(pointerType(), address), null());
+    }
+    const mlir::Type tag = builder.getIntegerType(static_cast<unsigned>(shape.tagBytes * 8));
+    return arith::CmpIOp::create(builder, location, arith::CmpIPredicate::eq, load(tag, address), integer(tag, index));
 }
 
 mlir::Value Emitter::comparison(const tp::Node& node)
 {
+    if (node.children.size() == 1)
+    {
+        return methodComparison(node);
+    }
     if (node.children.size() != 2 || !node.children.front().type)
     {
         return unsupported(node, "сравнение этого типа пока не поддерживается бэкендом");
@@ -863,7 +1317,7 @@ mlir::Value Emitter::comparison(const tp::Node& node)
     const mlir::Value right = required(node.children[1]);
     const bool equality = node.operation == tp::Operator::Equal || node.operation == tp::Operator::NotEqual;
     const bool leftUnit = unitVariant(node.children[0]);
-    if (equality && (leftUnit || unitVariant(node.children[1])))
+    if (equality && !userComparison(type) && (leftUnit || unitVariant(node.children[1])))
     {
         const tp::Node& unit = node.children[leftUnit ? 0 : 1];
         mlir::Value equal = holdsVariant(leftUnit ? right : left, type, unit.index, node.offset);
@@ -873,20 +1327,19 @@ mlir::Value Emitter::comparison(const tp::Node& node)
         }
         return equal;
     }
-    if (type->kind == TypeKind::Str && !equality)
+    const bool composite = isAggregate(type) || type->kind == TypeKind::Reference || niche(type);
+    if (!composite)
     {
-        const mlir::Value order = callRuntime("splav_rt_compare_text",
-            {dataOf(left), lengthOf(left), dataOf(right), lengthOf(right)}, builder.getI32Type());
-        return arith::CmpIOp::create(
-            builder, location, integerPredicate(node.operation, true), order, integer(builder.getI32Type(), 0));
-    }
-    if (isAggregate(type) || type->kind == TypeKind::Reference || niche(type))
-    {
-        if (!equality)
+        const mlir::Type scalar = scalarType(type);
+        if (!scalar || llvm::isa<llvmir::LLVMPointerType>(scalar))
         {
-            return unsupported(node, "порядок `" + tp::typeName(type) + "` пока не поддерживается бэкендом");
+            return unsupported(node, "сравнение этого типа пока не поддерживается бэкендом");
         }
-        comparing.clear();
+        return compareScalars(node.operation, type, left, right);
+    }
+    comparing.clear();
+    if (equality)
+    {
         mlir::Value equal = equalValues(left, right, type, node.offset);
         if (node.operation == tp::Operator::NotEqual)
         {
@@ -894,12 +1347,9 @@ mlir::Value Emitter::comparison(const tp::Node& node)
         }
         return equal;
     }
-    const mlir::Type scalar = scalarType(type);
-    if (!scalar || llvm::isa<llvmir::LLVMPointerType>(scalar))
-    {
-        return unsupported(node, "сравнение этого типа пока не поддерживается бэкендом");
-    }
-    return compareScalars(node.operation, type, left, right);
+    const mlir::Value order = orderValues(left, right, type, node.offset);
+    return arith::CmpIOp::create(
+        builder, location, integerPredicate(node.operation, true), order, integer(builder.getI32Type(), 0));
 }
 
 mlir::Value Emitter::logical(const tp::Node& node)
@@ -1011,9 +1461,18 @@ std::optional<mlir::Value> Emitter::conversion(const tp::Node& node)
     case tp::Conversion::ShareReference:
     case tp::Conversion::ShareSlice:
     case tp::Conversion::DropSentinel:
+    case tp::Conversion::Function:
         return expression(source);
+    case tp::Conversion::Dynamic:
+        return erase(node);
     case tp::Conversion::Reference:
-        return address(source);
+        if (isClosureReference(node.type) && source.type && source.type->kind == TypeKind::Reference
+            && isClosureReference(source.type->inner))
+        {
+            const mlir::Value held = required(source);
+            return loadValue(held, node.type, node.offset);
+        }
+        return unsupported(node, "преобразование к `" + tp::typeName(node.type) + "` пока не поддерживается");
     case tp::Conversion::Some:
     {
         const mlir::Value value = required(source);
@@ -1060,7 +1519,7 @@ std::optional<mlir::Value> Emitter::attempt(const tp::Node& node)
 {
     const tp::Node& operand = node.children.front();
     const std::optional<Variants> shape = variants(operand.type);
-    const std::optional<Variants> result = variants(current->result);
+    const std::optional<Variants> result = variants(returnType);
     const mlir::Value value = required(operand);
     if (terminated())
     {
@@ -1077,8 +1536,8 @@ std::optional<mlir::Value> Emitter::attempt(const tp::Node& node)
         arith::CmpIOp::create(builder, location, arith::CmpIPredicate::ne, tag, integer(builder.getI8Type(), success));
     when(failed, [&]
     {
-        const mlir::Value error = allocate(current->result, node.offset);
-        zeroBytes(error, layout(current->result).size);
+        const mlir::Value error = allocate(returnType, node.offset);
+        zeroBytes(error, layout(returnType).size);
         store(integer(builder.getI8Type(), failure), error);
         if (!shape->payload[failure].empty() && !result->payload[failure].empty())
         {

@@ -47,6 +47,7 @@ Layout measure(const TypePtr& type, const NamedLayout& named)
         return type->inner && (type->inner->kind == TypeKind::Function || isDyn(type->inner)) ? FAT_POINTER
                                                                                               : THIN_POINTER;
     case TypeKind::Pointer:
+        return isDyn(type->inner) ? FAT_POINTER : THIN_POINTER;
     case TypeKind::Function:
         return THIN_POINTER;
     case TypeKind::Array:

@@ -975,8 +975,22 @@ std::string show(const TypePtr& type)
         return type->decl->name;
     case TypeKind::RegValue:
         return "память.Рег";
-    default:
+    case TypeKind::Unknown:
+    case TypeKind::TypeParameter:
+    case TypeKind::Arena:
+    case TypeKind::TypeValue:
         return repr(type);
+    case TypeKind::Function:
+    {
+        std::string parameters;
+        for (const TypePtr& parameter : type->items)
+        {
+            parameters += (parameters.empty() ? "" : ", ") + repr(parameter);
+        }
+        return "функ[" + type->name + "](" + parameters + ") -> " + repr(type->target);
+    }
+    default:
+        return type->name;
     }
 }
 

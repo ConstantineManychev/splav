@@ -241,11 +241,34 @@ struct Constant
     Node value;
 };
 
+struct ComparisonMethods
+{
+    std::string type;
+    std::string equality;
+    std::string ordering;
+};
+
+struct TraitEntry
+{
+    std::string name;
+    std::vector<std::string> methods;
+};
+
+struct MethodTable
+{
+    std::string trait;
+    std::string type;
+    std::vector<std::string> methods;
+};
+
 struct Program
 {
     std::vector<Function> functions;
     std::vector<TypeEntry> types;
     std::vector<Constant> constants;
+    std::vector<ComparisonMethods> comparisons;
+    std::vector<TraitEntry> traits;
+    std::vector<MethodTable> tables;
     std::shared_ptr<const void> owner;
 };
 

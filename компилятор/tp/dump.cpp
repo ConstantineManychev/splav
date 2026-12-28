@@ -315,6 +315,20 @@ std::string dump(const Program& program)
             result += "  " + variant.name + "(" + payload + ")\n";
         }
     }
+    for (const ComparisonMethods& methods : program.comparisons)
+    {
+        result += "сравнение " + methods.type + (methods.equality.empty() ? "" : " равно: " + methods.equality)
+            + (methods.ordering.empty() ? "" : " порядок: " + methods.ordering) + "\n";
+    }
+    for (const MethodTable& table : program.tables)
+    {
+        result += "таблица " + table.trait + " для " + table.type + ":";
+        for (const std::string& method : table.methods)
+        {
+            result += " " + method;
+        }
+        result += "\n";
+    }
     for (const Constant& constant : program.constants)
     {
         result += "конст " + constant.name + ": " + typeName(constant.type) + "\n";

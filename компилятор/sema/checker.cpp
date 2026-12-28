@@ -145,6 +145,11 @@ public:
         return found;
     }
 
+    bool satisfies(const TypePtr& type, const TypeDecl* trait) const
+    {
+        return implements(type, trait);
+    }
+
     std::vector<TypePtr> fieldTypes(const TypePtr& named)
     {
         std::vector<TypePtr> result;
@@ -4621,16 +4626,61 @@ private:
         return pointer->inner->kind == TypeKind::Void || compatible(stripReferences(given->inner), pointer->inner);
     }
 
+    TypePtr declaredResult(const FunctionInfo& function, const TypeContext& context)
+    {
+        bool afterArrow = false;
+        TypePtr result;
+        function.signature.forEachChild([&](const SyntaxNodeView& child, const std::optional<SyntaxToken>& token)
+        {
+            if (token)
+            {
+                afterArrow = afterArrow || token->kind == Arrow;
+                return;
+            }
+            if (afterArrow && child.kind() != ParamList)
+            {
+                result = resolveType(child, context);
+                afterArrow = false;
+            }
+        });
+        return result;
+    }
+
     TypePtr callFunction(const FunctionInfo& function, const SyntaxNodeView& call,
         const std::vector<SyntaxNodeView>& values, const TypePtr& receiver, bool instance, const TypePtr& expected,
         const std::map<std::string, TypePtr>& extra = {})
     {
-        (void)expected;
         TypeContext context{function.module, extra, receiver, {}};
+        std::map<uint64_t, std::string> placeholderKeys;
+        std::set<uint64_t> placeholders;
+        std::map<std::string, SyntaxNodeView> sources;
         for (size_t index = 0; index < function.ownerParameters.size(); ++index)
         {
-            const bool known = receiver && receiver->kind == TypeKind::Named && index < receiver->arguments.size();
-            context.substitution[function.ownerParameters[index]] = known ? receiver->arguments[index] : unknownType();
+            const std::string& key = function.ownerParameters[index];
+            const bool known = receiver && receiver->kind == TypeKind::Named && index < receiver->arguments.size()
+                && isKnown(receiver->arguments[index]);
+            if (known)
+            {
+                context.substitution[key] = receiver->arguments[index];
+                continue;
+            }
+            if (instance)
+            {
+                context.substitution[key] = unknownType();
+                continue;
+            }
+            const TypePtr placeholder = placeholderType(key);
+            context.substitution[key] = placeholder;
+            placeholderKeys[placeholder->placeholder] = key;
+            placeholders.insert(placeholder->placeholder);
+        }
+        if (!placeholders.empty() && isKnown(expected))
+        {
+            const TypePtr declared = declaredResult(function, context);
+            if (declared && mentions(declared, placeholders))
+            {
+                unify(declared, stripReferences(expected), placeholderKeys, context.substitution, sources, call);
+            }
         }
         std::vector<SyntaxNodeView> parameters;
         if (const SyntaxNodeView list = function.signature.node(ParamList))
@@ -4653,10 +4703,7 @@ private:
         const bool explicitTypes = comptime > 0
             && (variadic ? values.size() + 1 >= parameters.size() && !values.empty() && denotesType(values.front())
                          : values.size() == parameters.size());
-        std::map<uint64_t, std::string> placeholderKeys;
-        std::set<uint64_t> placeholders;
         std::vector<UnifiedArgument> unified;
-        std::map<std::string, SyntaxNodeView> sources;
         std::vector<std::pair<std::string, SyntaxNodeView>> comptimeParameters;
         size_t valueIndex = 0;
         for (const SyntaxNodeView& parameter : parameters)
@@ -4786,21 +4833,8 @@ private:
                                    : say("исправление дописывает `требует Регион` в эту сигнатуру",
                                          "the fix adds `требует Регион` to this signature")}});
         }
-        bool afterArrow = false;
-        TypePtr result = builtinType("пусто");
-        function.signature.forEachChild([&](const SyntaxNodeView& child, const std::optional<SyntaxToken>& token)
-        {
-            if (token)
-            {
-                afterArrow = afterArrow || token->kind == Arrow;
-                return;
-            }
-            if (afterArrow && child.kind() != ParamList)
-            {
-                result = resolveType(child, context);
-                afterArrow = false;
-            }
-        });
+        const TypePtr declared = declaredResult(function, context);
+        const TypePtr result = declared ? declared : builtinType("пусто");
         noteFunctionCall(function, call, context, comptimeParameters, receiver, result);
         return result;
     }
@@ -5100,7 +5134,14 @@ private:
         const TypePtr second = valueOf(infer(operand, shift ? unknownType() : anchor));
         if (second && second->kind == TypeKind::Vector && !shift && (isNumeric(first) || literalKind(first)))
         {
-            requireCompatible(first, second->inner, node);
+            if (kind == Star)
+            {
+                requireCompatible(first, second->inner, node);
+            }
+            else
+            {
+                expectCompatible(first, second, node.nodes().front(), SyntaxNodeView());
+            }
             return second;
         }
         if (shift || integerOperator(kind))
@@ -6237,6 +6278,11 @@ std::vector<TypePtr> Typer::fields(const TypePtr& named)
 std::vector<std::vector<TypePtr>> Typer::variants(const TypePtr& named)
 {
     return state->checkerFor(named->decl->module).variantTypes(named);
+}
+
+bool Typer::implements(const TypePtr& named, const TypeDecl* trait)
+{
+    return state->checkerFor(named->decl->module).satisfies(named, trait);
 }
 
 std::vector<Report> checkTypes(

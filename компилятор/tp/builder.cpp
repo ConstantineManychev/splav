@@ -116,13 +116,28 @@ bool valueParameters(const FunctionInfo& function)
     return false;
 }
 
-bool hasComptimeParameters(const FunctionInfo& function)
+bool declaresTypeResult(const SyntaxNodeView& signature)
 {
-    if (function.signature.node(ComptimeParamList) || !function.ownerParameters.empty()
-        || (function.owner != nullptr && !function.owner->parameters.empty()))
+    bool afterArrow = false;
+    bool found = false;
+    signature.forEachChild([&](const SyntaxNodeView& child, const std::optional<SyntaxToken>& token)
     {
-        return true;
-    }
+        if (token)
+        {
+            afterArrow = afterArrow || token->kind == Arrow;
+            return;
+        }
+        if (afterArrow && child.kind() == NameExpr)
+        {
+            const std::optional<SyntaxToken> name = child.token(Identifier);
+            found = found || (name && nameKey(name->text) == nameKey("тип"));
+        }
+    });
+    return found;
+}
+
+bool hasOwnComptimeParameters(const FunctionInfo& function)
+{
     const SyntaxNodeView list = function.signature.node(ParamList);
     if (!list)
     {
@@ -131,6 +146,12 @@ bool hasComptimeParameters(const FunctionInfo& function)
     const std::vector<SyntaxNodeView> parameters = list.nodes();
     return std::any_of(parameters.begin(), parameters.end(),
         [](const SyntaxNodeView& parameter) { return parameter.hasToken(KwComptime); });
+}
+
+bool hasComptimeParameters(const FunctionInfo& function)
+{
+    return function.signature.node(ComptimeParamList) || !function.ownerParameters.empty()
+        || (function.owner != nullptr && !function.owner->parameters.empty()) || hasOwnComptimeParameters(function);
 }
 
 struct Instance
@@ -201,6 +222,18 @@ public:
         std::sort(result.constants.begin(), result.constants.end(),
             [](const Constant& left, const Constant& right) { return left.name < right.name; });
         collectTypes();
+        for (auto& [name, methods] : comparisons)
+        {
+            result.comparisons.push_back(std::move(methods));
+        }
+        for (auto& [name, methods] : traits)
+        {
+            result.traits.push_back(tp::TraitEntry{name, std::move(methods)});
+        }
+        for (auto& [name, table] : tables)
+        {
+            result.tables.push_back(std::move(table));
+        }
         result.owner = std::make_shared<const Ownership>(Ownership{program, analysis});
         return std::move(result);
     }
@@ -373,6 +406,11 @@ private:
         {
             settle(cleanup.body);
         }
+        requireTables(built.body);
+        for (const Cleanup& cleanup : built.cleanups)
+        {
+            requireTables(cleanup.body);
+        }
         result.functions.push_back(std::move(built));
     }
 
@@ -519,6 +557,10 @@ private:
         if (from->kind == TypeKind::Never)
         {
             return convert(std::move(node), target, Conversion::Never);
+        }
+        if (isDyn(target))
+        {
+            return node;
         }
         if (literalKind(from) && (numericLike(target) || literalKind(target)))
         {
@@ -718,6 +760,7 @@ private:
             if (built.children.size() == 2)
             {
                 matchMembershipTypes(built.children.front(), built.children.back());
+                requireComparisons(stripReferences(built.children.front().type));
             }
             return built;
         }
@@ -1022,7 +1065,16 @@ private:
         {
             return error(node, "нет поля " + std::string(member.text));
         }
-        Node built = wrap(Op::Field, typeOf(node), std::move(object), normalizedName(member.text));
+        TypePtr fieldType = typeOf(node);
+        if (!isKnown(fieldType) && type->kind == TypeKind::Named)
+        {
+            const std::vector<TypePtr> declared = typer.fields(type);
+            if (*position < declared.size())
+            {
+                fieldType = declared[*position];
+            }
+        }
+        Node built = wrap(Op::Field, fieldType, std::move(object), normalizedName(member.text));
         built.offset = node.offset();
         built.index = static_cast<uint32_t>(*position);
         return built;
@@ -1170,6 +1222,7 @@ private:
             {
                 built.children.push_back(std::move(argument));
             }
+            requireComparisons(stripReferences(built.children.front().type));
             return built;
         }
         case CalleeKind::Function:
@@ -1242,6 +1295,7 @@ private:
         {
             Node built =
                 make(fact.kind == CalleeKind::Dynamic ? Op::CallDynamic : Op::CallDerived, fact.result, at, fact.name);
+            requireComparisons(stripReferences(left.type));
             built.children.push_back(std::move(left));
             for (Node& argument : rest)
             {
@@ -1400,6 +1454,17 @@ private:
         writable = coerce(std::move(writable), shared);
     }
 
+    bool yieldsType(const SyntaxNodeView& node)
+    {
+        if (node.kind() != CallExpr)
+        {
+            const TypePtr found = typeOf(node);
+            return found && found->kind == TypeKind::Meta;
+        }
+        const CallFact* fact = callAt(node);
+        return fact != nullptr && fact->function != nullptr && declaresTypeResult(fact->function->signature);
+    }
+
     Node comparison(const SyntaxNodeView& node)
     {
         const std::vector<SyntaxNodeView> operands = node.nodes();
@@ -1407,6 +1472,12 @@ private:
         if (operands.size() < 2 || operators.empty())
         {
             return error(node, "неполное сравнение");
+        }
+        if (yieldsType(operands[0]))
+        {
+            const std::optional<ConstantValue> known = evaluated(node);
+            return known ? materialize(*known, booleanType(), node.offset(), typer)
+                         : error(node, "сравнение типов не вычисляется при сборке");
         }
         Node left = value(operands[0]);
         Node right = value(operands[1]);
@@ -1435,7 +1506,8 @@ private:
         shareSlices(left, right);
         const SyntaxKind kind = operators.front().kind;
         const bool equality = kind == EqEq || kind == NotEq;
-        if (left.type && left.type->kind == TypeKind::Named)
+        if (left.type && left.type->kind == TypeKind::Named && right.type
+            && !sameType(stripReferences(left.type), stripReferences(right.type)))
         {
             const FunctionInfo* method =
                 declarations.method(left.type->decl, "", nameKey(equality ? "равно" : "сравнить"));
@@ -1445,6 +1517,10 @@ private:
                 fact.function = method;
                 fact.result = equality ? booleanType() : unknownType();
                 std::vector<Node> rest;
+                if (right.type->kind != TypeKind::Reference)
+                {
+                    right = wrap(Op::Borrow, referenceTo(right.type, false), std::move(right));
+                }
                 rest.push_back(std::move(right));
                 Node built = operatorCall(fact, std::move(left), std::move(rest), node);
                 if (!equality)
@@ -1456,11 +1532,183 @@ private:
                 return compared;
             }
         }
+        requireComparisons(stripReferences(left.type));
         Node built = make(Op::Compare, booleanType(), node);
         built.operation = operatorOf(operators.front().kind);
         built.children.push_back(std::move(left));
         built.children.push_back(std::move(right));
         return built;
+    }
+
+    const TypeDecl* preludeTrait(const std::string& name) const
+    {
+        const Entry* found =
+            declarations.prelude != nullptr ? declarations.lookup(declarations.prelude, nameKey(name)) : nullptr;
+        return found != nullptr && found->kind == EntryKind::Type ? found->type : nullptr;
+    }
+
+    std::string comparisonMethod(const TypePtr& type, const std::string& trait, const std::string& method)
+    {
+        const TypeDecl* contract = preludeTrait(trait);
+        const FunctionInfo* found = declarations.method(type->decl, "", nameKey(method));
+        if (contract == nullptr || found == nullptr || !typer.implements(type, contract))
+        {
+            return {};
+        }
+        Bindings bindings;
+        for (size_t index = 0; index < found->ownerParameters.size() && index < type->arguments.size(); ++index)
+        {
+            bindings[found->ownerParameters[index]] = type->arguments[index];
+        }
+        return enqueue(*found, bindings);
+    }
+
+    void requireComparisons(const TypePtr& type)
+    {
+        if (!type || !isKnown(type))
+        {
+            return;
+        }
+        if (type->kind == TypeKind::Named)
+        {
+            const std::string name = typeName(type);
+            if (type->decl == nullptr || !comparedTypes.insert(name).second)
+            {
+                return;
+            }
+            tp::ComparisonMethods methods{
+                name, comparisonMethod(type, "Равенство", "равно"), comparisonMethod(type, "Сравнение", "сравнить")};
+            if (!methods.equality.empty() || !methods.ordering.empty())
+            {
+                comparisons[name] = std::move(methods);
+            }
+            if (type->decl->kind == DeclKind::Enum)
+            {
+                for (const std::vector<TypePtr>& payloads : typer.variants(type))
+                {
+                    for (const TypePtr& payload : payloads)
+                    {
+                        requireComparisons(payload);
+                    }
+                }
+                return;
+            }
+            for (const TypePtr& field : typer.fields(type))
+            {
+                requireComparisons(field);
+            }
+            return;
+        }
+        requireComparisons(type->inner);
+        for (const TypePtr& argument : type->arguments)
+        {
+            requireComparisons(argument);
+        }
+    }
+
+    static TypePtr erased(TypePtr type)
+    {
+        type = stripReferences(type);
+        while (isUnique(type) && !type->arguments.empty())
+        {
+            type = stripReferences(type->arguments.front());
+        }
+        return isDyn(type) ? type : TypePtr();
+    }
+
+    std::vector<std::string> traitMethods(const TypePtr& dynamic)
+    {
+        std::vector<std::string> keys;
+        const SyntaxNodeView list =
+            dynamic->decl != nullptr ? dynamic->decl->node.node(SignatureList) : SyntaxNodeView();
+        if (!list)
+        {
+            return keys;
+        }
+        for (const SyntaxNodeView& signature : list.nodes())
+        {
+            for (const SyntaxToken& token : signature.tokens())
+            {
+                if (token.kind == Identifier)
+                {
+                    keys.push_back(nameKey(token.text));
+                    break;
+                }
+            }
+        }
+        return keys;
+    }
+
+    std::vector<std::string> requireTrait(const TypePtr& dynamic)
+    {
+        const std::string name = typeName(dynamic);
+        const auto [entry, inserted] = traits.try_emplace(name);
+        if (inserted)
+        {
+            entry->second = traitMethods(dynamic);
+        }
+        return entry->second;
+    }
+
+    void requireTable(TypePtr concrete, const TypePtr& dynamic)
+    {
+        while (isUnique(concrete) && !concrete->arguments.empty())
+        {
+            concrete = stripReferences(concrete->arguments.front());
+        }
+        if (!concrete || !dynamic || isDyn(concrete) || !isKnown(concrete))
+        {
+            return;
+        }
+        const std::string trait = typeName(dynamic);
+        const std::string type = typeName(concrete);
+        if (tables.contains(trait + " " + type))
+        {
+            return;
+        }
+        tp::MethodTable table{trait, type, {}};
+        for (const std::string& key : requireTrait(dynamic))
+        {
+            const FunctionInfo* method = concrete->kind == TypeKind::Named
+                ? declarations.method(concrete->decl, "", key)
+                : declarations.method(nullptr, concrete->builtin, key);
+            if (method == nullptr || hasOwnComptimeParameters(*method))
+            {
+                table.methods.emplace_back();
+                continue;
+            }
+            Bindings bindings;
+            for (size_t index = 0; index < method->ownerParameters.size() && index < concrete->arguments.size();
+                ++index)
+            {
+                bindings[method->ownerParameters[index]] = concrete->arguments[index];
+            }
+            table.methods.push_back(enqueue(*method, bindings));
+        }
+        tables.emplace(trait + " " + type, std::move(table));
+    }
+
+    void requireTables(const Node& node)
+    {
+        if (node.op == Op::Convert && node.conversion == Conversion::Dynamic && node.children.size() == 1)
+        {
+            requireTable(stripReferences(node.children.front().type), erased(node.type));
+        }
+        if (node.op == Op::CallDynamic && !node.children.empty())
+        {
+            if (const TypePtr dynamic = erased(node.children.front().type))
+            {
+                requireTrait(dynamic);
+            }
+        }
+        if (node.op == Op::Call && node.children.size() == 1 && isUnique(node.type) && erased(node.type))
+        {
+            requireTable(stripReferences(node.children.front().type), erased(node.type));
+        }
+        for (const Node& child : node.children)
+        {
+            requireTables(child);
+        }
     }
 
     TypePtr resultOf(const FunctionInfo& function)
@@ -2765,6 +3013,10 @@ private:
     const Declarations& declarations;
     Program result;
     std::deque<Instance> pending;
+    std::map<std::string, tp::ComparisonMethods> comparisons;
+    std::map<std::string, std::vector<std::string>> traits;
+    std::map<std::string, tp::MethodTable> tables;
+    std::set<std::string> comparedTypes;
     std::set<std::string> queued;
     std::deque<ConstantRequest> pendingConstants;
     std::set<std::string> constantNames;

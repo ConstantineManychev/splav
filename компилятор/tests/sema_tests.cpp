@@ -534,6 +534,62 @@ SPLAV_TEST(checksMembershipTypes, "типы: стороны `в` одного т
         "отчёты");
 }
 
+SPLAV_TEST(
+    checksVectorScalarAndUniqueInference, "типы: скаляр слева от вектора только в умножении, `Уник.новый` выводит `Т`")
+{
+    Program program(context.root(), context.root() / pathFromUtf8("библиотека"));
+    const std::string source = R"(структ Точка
+{
+    х: ц32
+}
+
+функ вход()
+{
+    а = Вектор(в32, 2){1.0, 2.0}
+    _ = 2.0 * а
+    _ = а / 2.0
+    _ = 2.0 - а
+    коробка = Уник.новый(Точка{х: 1})
+    отложить коробка.освободить()
+    число: Уник(ц64) = Уник.новый(5)
+    отложить число.освободить()
+    _ = коробка.х + 1
+    _ = коробка.у
+}
+)";
+    Module* module = program.loadSource(source, "проба");
+    context.expectEqual(reportedFor(program, module, context.root(), false),
+        std::string("11:9 ошибка С0303 «2.0»: ожидался тип `Вектор(в32, 2)`, а получен `компил_вещ`\n"
+                    "17:17 ошибка С0320 «у»: у типа `Точка` нет поля `у`"),
+        "отчёты");
+}
+
+SPLAV_TEST(printsFunctionTypesWithoutRecursion, "память: `*` от функции-значения не зацикливает печать типа")
+{
+    Program program(context.root(), context.root() / pathFromUtf8("библиотека"));
+    const std::string source = R"([Кадровый] структ Список
+{
+    дела: [4]?&функ() -> ц32
+}
+
+функ вход()
+{
+    изм пустые: [4]?&функ() -> ц32
+    дела = Список{дела: пустые}
+    цикл дело в дела.дела
+    {
+        выбор дело
+        {
+            Есть(ф) => { _ = (*ф)() }
+            Ничего => {}
+        }
+    }
+}
+)";
+    Module* module = program.loadSource(source, "проба");
+    context.expectEqual(reportedFor(program, module, context.root(), true), std::string(), "отчёты");
+}
+
 SPLAV_TEST(checksCompositeTypes, "типы: составные типы, литералы, нагрузка вариантов и функции-значения")
 {
     Program program(context.root(), context.root() / pathFromUtf8("библиотека"));

@@ -2,8 +2,6 @@
 
 #include "dialect/splav_ops.hpp"
 
-#include <charconv>
-
 namespace splav::codegen
 {
 
@@ -12,17 +10,14 @@ namespace
 
 namespace arith = mlir::arith;
 
-uint64_t arrayLength(const TypePtr& type)
-{
-    uint64_t length = 0;
-    std::from_chars(type->builtin.data(), type->builtin.data() + type->builtin.size(), length);
-    return length;
-}
-
 }
 
 mlir::Value Emitter::fieldAddress(mlir::Value base, const TypePtr& type, uint32_t index, uint32_t offset)
 {
+    if (type && type->kind == TypeKind::Vector && index < itemCount(type))
+    {
+        return at(base, index * stride(type->inner));
+    }
     const tp::TypeEntry* info = entry(type);
     if (info == nullptr || info->enumeration || info->columns || index >= info->fields.size())
     {
@@ -89,6 +84,21 @@ mlir::Value Emitter::array(const tp::Node& node)
     return result;
 }
 
+mlir::Value Emitter::vector(const tp::Node& node)
+{
+    const mlir::Value result = allocate(node.type, node.offset);
+    const TypePtr& element = node.type->inner;
+    for (size_t index = 0; index < node.children.size(); ++index)
+    {
+        const mlir::Value value = required(node.children[index]);
+        if (!terminated())
+        {
+            store(value, at(result, index * stride(element)));
+        }
+    }
+    return result;
+}
+
 mlir::Value Emitter::variant(const tp::Node& node)
 {
     std::vector<mlir::Value> payload;
@@ -114,7 +124,10 @@ mlir::Value Emitter::makeVariant(
         return result;
     }
     zeroBytes(result, layout(type).size);
-    store(integer(builder.getIntegerType(static_cast<unsigned>(shape->tagBytes * 8)), index), result);
+    if (!shape->niche)
+    {
+        store(integer(builder.getIntegerType(static_cast<unsigned>(shape->tagBytes * 8)), index), result);
+    }
     for (size_t item = 0; item < payload.size() && item < shape->payload[index].size(); ++item)
     {
         const TypePtr& stored = shape->payload[index][item];
@@ -131,7 +144,7 @@ Sequence Emitter::sequence(const tp::Node& base)
     const mlir::Value source = address(base);
     if (base.type->kind == TypeKind::Array)
     {
-        return Sequence{source, word(arrayLength(base.type))};
+        return Sequence{source, word(itemCount(base.type))};
     }
     const mlir::Value count = lengthOf(source);
     return Sequence{dataOf(source), count};
@@ -202,7 +215,7 @@ std::optional<mlir::Value> Emitter::length(const tp::Node& node)
     const mlir::Value value = address(source);
     if (type && type->kind == TypeKind::Array)
     {
-        return word(arrayLength(type));
+        return word(itemCount(type));
     }
     if (type && (type->kind == TypeKind::Slice || type->kind == TypeKind::Str))
     {

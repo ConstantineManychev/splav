@@ -356,7 +356,13 @@ private:
         }
         for (size_t index = 0; index < wanted; ++index)
         {
-            expect(node.children[index], callee.locals[callee.parameters[index]].type, "аргумент");
+            const TypePtr& parameter = callee.locals[callee.parameters[index]].type;
+            const bool boxed =
+                callee.builtin && parameter && parameter->kind == TypeKind::Named && parameter->builtin == "дин";
+            if (!boxed)
+            {
+                expect(node.children[index], parameter, "аргумент");
+            }
         }
         expect(node, callee.result, "результат вызова");
     }

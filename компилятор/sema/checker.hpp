@@ -27,6 +27,7 @@ public:
     Facts constant(Module& module, const SyntaxNodeView& item);
     std::vector<TypePtr> fields(const TypePtr& named);
     std::vector<std::vector<TypePtr>> variants(const TypePtr& named);
+    bool implements(const TypePtr& named, const TypeDecl* trait);
 
 private:
     struct State;

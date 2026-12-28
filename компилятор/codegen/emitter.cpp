@@ -55,12 +55,20 @@ std::string Emitter::run(const std::string& entryModule, mlir::ModuleOp target)
     {
         emitEntryPoint(item, require(item));
     }
-    while (!pending.empty())
+    while (!pending.empty() || !closures.empty())
     {
-        const auto [next, operation] = pending.back();
-        pending.pop_back();
-        emitFunction(*next, operation);
+        if (!pending.empty())
+        {
+            const auto [next, operation] = pending.back();
+            pending.pop_back();
+            emitFunction(*next, operation);
+            continue;
+        }
+        const ClosureJob job = closures.back();
+        closures.pop_back();
+        emitClosure(job);
     }
+    fillTables(startCall);
     return {};
 }
 
@@ -204,6 +212,7 @@ void Emitter::emitEntryPoint(const tp::Function& item, func::FuncOp entry)
     frame = main.addEntryBlock();
     builder.setInsertionPointToStart(frame);
     callRuntime("splav_rt_start", {});
+    startCall = &frame->back();
     llvm::SmallVector<mlir::Value> arguments;
     mlir::Value outcome;
     if (!isVoid(item.result))
@@ -235,31 +244,25 @@ void Emitter::emitEntryPoint(const tp::Function& item, func::FuncOp entry)
 void Emitter::emitFunction(const tp::Function& item, func::FuncOp operation)
 {
     current = &item;
+    returnType = item.result;
     if (item.external || item.builtin || !item.foreign.empty())
     {
         report(item.body.offset, "функция `" + item.name + "` пока не поддерживается бэкендом");
         return;
     }
-    loops.clear();
-    regions.clear();
-    regionCleanups.clear();
-    resultAddress = {};
-    slots.assign(item.locals.size(), mlir::Value());
-    frame = operation.addEntryBlock();
-    operation.setPublic();
-    builder.setInsertionPointToStart(frame);
+    mlir::Block* entry = startFrame(operation);
     unsigned next = 0;
     if (!isVoid(item.result) && isAggregate(item.result))
     {
-        resultAddress = frame->getArgument(next++);
+        resultAddress = entry->getArgument(next++);
     }
     if (item.regionParameter)
     {
-        regions.push_back(frame->getArgument(next++));
+        regions.push_back(entry->getArgument(next++));
     }
     for (const uint32_t id : item.parameters)
     {
-        const mlir::Value argument = frame->getArgument(next++);
+        const mlir::Value argument = entry->getArgument(next++);
         if (isAggregate(item.locals[id].type))
         {
             slots[id] = argument;
@@ -271,9 +274,29 @@ void Emitter::emitFunction(const tp::Function& item, func::FuncOp operation)
     }
     builder.setInsertionPointToEnd(frame);
     block(item.body);
+    finishFrame(operation);
+}
+
+mlir::Block* Emitter::startFrame(func::FuncOp operation)
+{
+    loops.clear();
+    regions.clear();
+    regionCleanups.clear();
+    transient.clear();
+    resultAddress = {};
+    frameRegion = {};
+    slots.assign(current->locals.size(), mlir::Value());
+    frame = operation.addEntryBlock();
+    operation.setPublic();
+    builder.setInsertionPointToStart(frame);
+    return frame;
+}
+
+void Emitter::finishFrame(func::FuncOp operation)
+{
     if (!terminated())
     {
-        if (isVoid(item.result) || resultAddress)
+        if (isVoid(returnType) || resultAddress)
         {
             dialect::ReturnOp::create(builder, location, mlir::ValueRange());
         }
@@ -282,6 +305,7 @@ void Emitter::emitFunction(const tp::Function& item, func::FuncOp operation)
             llvmir::UnreachableOp::create(builder, location);
         }
     }
+    releaseFrameRegion(operation);
 }
 
 Emitted emit(
